@@ -1,0 +1,10 @@
+{
+  "properties": [
+    {
+      "name": "payment.failure.rate",
+      "type": "java.lang.Integer",
+      "defaultValue": 10,
+      "description": "The simulated gateway fails one in this many attempts on average. Zero disables random failures."
+    }
+  ]
+}
