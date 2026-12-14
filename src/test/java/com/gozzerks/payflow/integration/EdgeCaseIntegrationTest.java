@@ -1,5 +1,6 @@
 package com.gozzerks.payflow.integration;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.gozzerks.payflow.config.TestJwtTokenFactory;
 import com.gozzerks.payflow.config.TestSecurityConfig;
 import com.gozzerks.payflow.config.TestcontainersConfiguration;
@@ -46,51 +47,57 @@ class EdgeCaseIntegrationTest {
         @Test
         @DisplayName("Concurrent requests with the same idempotency key create exactly one order")
         void concurrentSameKeyShouldNotCreateDuplicates() throws Exception {
-            // Arrange
-            String idempotencyKey = "race-condition-" + UUID.randomUUID();
-            CreateOrderRequest request = new CreateOrderRequest(new BigDecimal("50.00"), "GBP");
+            var request = new CreateOrderRequest(new BigDecimal("50.00"), "GBP");
+            assertConcurrentResponses(Collections.nCopies(10, request));
+        }
 
-            int threadCount = 10;
-            ExecutorService executor = Executors.newFixedThreadPool(threadCount);
-            CountDownLatch startGate = new CountDownLatch(1);
-            List<Future<ResponseEntity<OrderResponse>>> futures = new ArrayList<>();
+        @Test
+        @DisplayName("Only requests for the winning amount receive the order when two amounts race")
+        void concurrentDifferentPaymentsShouldConflict() throws Exception {
+            var ten = new CreateOrderRequest(BigDecimal.TEN, "GBP");
+            var twenty = new CreateOrderRequest(new BigDecimal("20"), "GBP");
+            assertConcurrentResponses(List.of(ten, twenty, ten, twenty, ten, twenty, ten, twenty, ten, twenty));
+        }
 
-            for (int i = 0; i < threadCount; i++) {
-                futures.add(executor.submit(() -> {
-                    startGate.await(); // All threads start simultaneously
-                    return createOrder(request, idempotencyKey);
-                }));
+        private void assertConcurrentResponses(List<CreateOrderRequest> requests) throws Exception {
+            String key = "race-" + UUID.randomUUID();
+            var responses = submitTogether(key, requests);
+
+            // The database can contain one row even when some HTTP requests failed.
+            Order winner = orderRepository.findByIdempotencyKey(key).orElseThrow();
+            assertThat(requests).anyMatch(r -> r.amount().compareTo(winner.getAmount()) == 0);
+            for (int i = 0; i < requests.size(); i++) {
+                var response = responses.get(i);
+                assertThat(response.getBody()).isNotNull();
+                if (requests.get(i).amount().compareTo(winner.getAmount()) == 0) {
+                    assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CREATED);
+                    assertThat(response.getBody().get("id").longValue()).isEqualTo(winner.getId());
+                } else {
+                    assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+                    assertThat(response.getBody().has("id")).isFalse();
+                }
             }
+        }
 
-            // Act - release all threads at once, then collect every response
-            startGate.countDown();
+        private List<ResponseEntity<JsonNode>> submitTogether(String key, List<CreateOrderRequest> requests)
+                throws Exception {
+            CyclicBarrier start = new CyclicBarrier(requests.size());
+            List<Future<ResponseEntity<JsonNode>>> futures = new ArrayList<>();
+            try (var executor = Executors.newFixedThreadPool(requests.size())) {
+                for (var request : requests) {
+                    futures.add(executor.submit(() -> {
+                        start.await(10, SECONDS);
+                        return createOrder(request, key, JsonNode.class);
+                    }));
+                }
 
-            List<ResponseEntity<OrderResponse>> responses = new ArrayList<>();
-            for (Future<ResponseEntity<OrderResponse>> future : futures) {
-                responses.add(future.get(10, SECONDS));
+                List<ResponseEntity<JsonNode>> responses = new ArrayList<>();
+                for (var future : futures) {
+                    responses.add(future.get(10, SECONDS));
+                }
+
+                return responses;
             }
-            executor.shutdown();
-
-            // Assert
-            // Every response must be a clean 201 - the idempotency race must NOT surface as a 500.
-            // This is the assertion that was missing before: the race produced 500s while the DB
-            // still ended up with one row, so a database-only check passed despite the bug.
-            assertThat(responses)
-                    .allSatisfy(resp -> assertThat(resp.getStatusCode()).isEqualTo(HttpStatus.CREATED));
-
-            // Every response must point at the SAME order id - one order, returned to all callers.
-            Set<Long> orderIds = new HashSet<>();
-            for (ResponseEntity<OrderResponse> resp : responses) {
-                assertThat(resp.getBody()).isNotNull();
-                orderIds.add(resp.getBody().id());
-            }
-            assertThat(orderIds).hasSize(1);
-
-            // And the database must hold exactly one order for this key.
-            List<Order> orders = orderRepository.findAll().stream()
-                    .filter(o -> idempotencyKey.equals(o.getIdempotencyKey()))
-                    .toList();
-            assertThat(orders).hasSize(1);
         }
     }
 
@@ -429,6 +436,10 @@ class EdgeCaseIntegrationTest {
     }
 
     private ResponseEntity<OrderResponse> createOrder(CreateOrderRequest request, String idempotencyKey) {
+        return createOrder(request, idempotencyKey, OrderResponse.class);
+    }
+
+    private <T> ResponseEntity<T> createOrder(CreateOrderRequest request, String idempotencyKey, Class<T> responseType) {
         HttpHeaders headers = new HttpHeaders();
         headers.setContentType(MediaType.APPLICATION_JSON);
         headers.setBearerAuth(TestJwtTokenFactory.generateToken("orders:write"));
@@ -441,7 +452,7 @@ class EdgeCaseIntegrationTest {
                 "http://localhost:" + port + "/orders",
                 HttpMethod.POST,
                 entity,
-                OrderResponse.class
+                responseType
         );
     }
 

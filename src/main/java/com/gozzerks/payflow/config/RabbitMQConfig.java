@@ -16,6 +16,7 @@ public class RabbitMQConfig {
     public static final String DLX = "dlx";
 
     public static final int MAX_RETRIES = 3;
+    public static final int RETRY_DELAY_SECONDS = 5;
 
     @Bean
     public Queue paymentQueue() {
@@ -30,7 +31,7 @@ public class RabbitMQConfig {
         return QueueBuilder.durable(PAYMENT_DLQ)
                 .deadLetterExchange(PAYMENT_EXCHANGE)
                 .deadLetterRoutingKey(PAYMENT_ROUTING_KEY)
-                .ttl(5000)
+                .ttl(RETRY_DELAY_SECONDS * 1000)
                 .build();
     }
 

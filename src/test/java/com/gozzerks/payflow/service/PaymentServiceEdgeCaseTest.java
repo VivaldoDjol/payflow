@@ -1,6 +1,8 @@
 package com.gozzerks.payflow.service;
 
 import com.gozzerks.payflow.exception.PaymentGatewayException;
+import com.gozzerks.payflow.event.DemoWorkerTrace;
+import com.gozzerks.payflow.event.PaymentRequestedEvent;
 import com.gozzerks.payflow.model.Order;
 import com.gozzerks.payflow.model.OrderStatus;
 import com.gozzerks.payflow.repository.OrderRepository;
@@ -9,10 +11,8 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.test.util.ReflectionTestUtils;
 
 import java.math.BigDecimal;
 import java.util.Optional;
@@ -30,7 +30,9 @@ class PaymentServiceEdgeCaseTest {
     @Mock
     private OrderRepository orderRepository;
 
-    @InjectMocks
+    @Mock
+    private DemoWorkerTrace trace;
+
     private PaymentService paymentService;
 
     @Mock
@@ -38,7 +40,7 @@ class PaymentServiceEdgeCaseTest {
 
     @BeforeEach
     void setUp() {
-        ReflectionTestUtils.setField(paymentService, "random", mockRandom);
+        paymentService = new PaymentService(orderRepository, trace, 10, mockRandom);
     }
 
     private Order orderInStatus(Long id, OrderStatus status) {
@@ -51,6 +53,20 @@ class PaymentServiceEdgeCaseTest {
         return order;
     }
 
+    private PaymentRequestedEvent event(long id) {
+        return new PaymentRequestedEvent(id, new BigDecimal("50.00"), "GBP", "key-" + id);
+    }
+
+    @Test
+    void zeroFailureRateDisablesSimulatedFailures() {
+        paymentService = new PaymentService(orderRepository, trace, 0, mockRandom);
+        Order order = orderInStatus(1L, OrderStatus.PROCESSING);
+        when(orderRepository.findForUpdateById(1L)).thenReturn(Optional.of(order));
+        paymentService.processPayment(event(1L));
+        assertThat(order.getStatus()).isEqualTo(OrderStatus.PAID);
+        verifyNoInteractions(mockRandom);
+    }
+
     @Nested
     @DisplayName("Terminal state protection — processPayment")
     class TerminalStateProcessPayment {
@@ -60,10 +76,10 @@ class PaymentServiceEdgeCaseTest {
         void processPaymentOnPaidOrderShouldBeNoOp() {
             // Arrange
             Order paidOrder = orderInStatus(1L, OrderStatus.PAID);
-            when(orderRepository.findById(1L)).thenReturn(Optional.of(paidOrder));
+            when(orderRepository.findForUpdateById(1L)).thenReturn(Optional.of(paidOrder));
 
             // Act
-            paymentService.processPayment(1L);
+            paymentService.processPayment(event(1L));
 
             // Assert
             assertThat(paidOrder.getStatus()).isEqualTo(OrderStatus.PAID);
@@ -75,10 +91,10 @@ class PaymentServiceEdgeCaseTest {
         void processPaymentOnFailedOrderShouldBeNoOp() {
             // Arrange
             Order failedOrder = orderInStatus(2L, OrderStatus.FAILED);
-            when(orderRepository.findById(2L)).thenReturn(Optional.of(failedOrder));
+            when(orderRepository.findForUpdateById(2L)).thenReturn(Optional.of(failedOrder));
 
             // Act
-            paymentService.processPayment(2L);
+            paymentService.processPayment(event(2L));
 
             // Assert
             assertThat(failedOrder.getStatus()).isEqualTo(OrderStatus.FAILED);
@@ -90,12 +106,12 @@ class PaymentServiceEdgeCaseTest {
         void processPaymentOnPendingOrderTransitionsToPaid() {
             // Arrange
             Order pendingOrder = orderInStatus(3L, OrderStatus.PENDING);
-            when(orderRepository.findById(3L)).thenReturn(Optional.of(pendingOrder));
+            when(orderRepository.findForUpdateById(3L)).thenReturn(Optional.of(pendingOrder));
             when(mockRandom.nextInt(10)).thenReturn(1); // success
             when(orderRepository.save(any(Order.class))).thenReturn(pendingOrder);
 
             // Act
-            paymentService.processPayment(3L);
+            paymentService.processPayment(event(3L));
 
             // Assert
             assertThat(pendingOrder.getStatus()).isEqualTo(OrderStatus.PAID);
@@ -111,10 +127,10 @@ class PaymentServiceEdgeCaseTest {
         void markAsFailedOnPaidOrderShouldBeNoOp() {
             // Arrange
             Order paidOrder = orderInStatus(1L, OrderStatus.PAID);
-            when(orderRepository.findById(1L)).thenReturn(Optional.of(paidOrder));
+            when(orderRepository.findForUpdateById(1L)).thenReturn(Optional.of(paidOrder));
 
             // Act
-            paymentService.markAsFailed(1L);
+            paymentService.markAsFailed(event(1L));
 
             // Assert
             assertThat(paidOrder.getStatus()).isEqualTo(OrderStatus.PAID);
@@ -126,15 +142,14 @@ class PaymentServiceEdgeCaseTest {
         void markAsFailedOnFailedOrderIsIdempotent() {
             // Arrange
             Order failedOrder = orderInStatus(2L, OrderStatus.FAILED);
-            when(orderRepository.findById(2L)).thenReturn(Optional.of(failedOrder));
-            when(orderRepository.save(any(Order.class))).thenReturn(failedOrder);
+            when(orderRepository.findForUpdateById(2L)).thenReturn(Optional.of(failedOrder));
 
             // Act
-            paymentService.markAsFailed(2L);
+            paymentService.markAsFailed(event(2L));
 
             // Assert
             assertThat(failedOrder.getStatus()).isEqualTo(OrderStatus.FAILED);
-            verify(orderRepository).save(failedOrder);
+            verify(orderRepository, never()).save(any());
         }
 
         @Test
@@ -142,11 +157,11 @@ class PaymentServiceEdgeCaseTest {
         void markAsFailedOnPendingOrder() {
             // Arrange
             Order pendingOrder = orderInStatus(3L, OrderStatus.PENDING);
-            when(orderRepository.findById(3L)).thenReturn(Optional.of(pendingOrder));
+            when(orderRepository.findForUpdateById(3L)).thenReturn(Optional.of(pendingOrder));
             when(orderRepository.save(any(Order.class))).thenReturn(pendingOrder);
 
             // Act
-            paymentService.markAsFailed(3L);
+            paymentService.markAsFailed(event(3L));
 
             // Assert
             assertThat(pendingOrder.getStatus()).isEqualTo(OrderStatus.FAILED);
@@ -162,11 +177,11 @@ class PaymentServiceEdgeCaseTest {
         void failureDoesNotCallSave() {
             // Arrange
             Order order = orderInStatus(1L, OrderStatus.PROCESSING);
-            when(orderRepository.findById(1L)).thenReturn(Optional.of(order));
+            when(orderRepository.findForUpdateById(1L)).thenReturn(Optional.of(order));
             when(mockRandom.nextInt(10)).thenReturn(0); // failure
 
             // Act & Assert
-            assertThatThrownBy(() -> paymentService.processPayment(1L))
+            assertThatThrownBy(() -> paymentService.processPayment(event(1L)))
                     .isInstanceOf(PaymentGatewayException.class);
 
             // Status stays PROCESSING — the exception is thrown without changing status
@@ -179,12 +194,12 @@ class PaymentServiceEdgeCaseTest {
         void successCallsSave() {
             // Arrange
             Order order = orderInStatus(1L, OrderStatus.PROCESSING);
-            when(orderRepository.findById(1L)).thenReturn(Optional.of(order));
+            when(orderRepository.findForUpdateById(1L)).thenReturn(Optional.of(order));
             when(mockRandom.nextInt(10)).thenReturn(5); // success
             when(orderRepository.save(any(Order.class))).thenReturn(order);
 
             // Act
-            paymentService.processPayment(1L);
+            paymentService.processPayment(event(1L));
 
             // Assert
             assertThat(order.getStatus()).isEqualTo(OrderStatus.PAID);
@@ -197,13 +212,13 @@ class PaymentServiceEdgeCaseTest {
     class RepositoryFailures {
 
         @Test
-        @DisplayName("processPayment should propagate DB exception on findById failure")
+        @DisplayName("processPayment should propagate DB exception on findForUpdateById failure")
         void processPaymentPropagatesDbException() {
             // Arrange
-            when(orderRepository.findById(1L)).thenThrow(new RuntimeException("DB connection lost"));
+            when(orderRepository.findForUpdateById(1L)).thenThrow(new RuntimeException("DB connection lost"));
 
             // Act & Assert
-            assertThatThrownBy(() -> paymentService.processPayment(1L))
+            assertThatThrownBy(() -> paymentService.processPayment(event(1L)))
                     .isInstanceOf(RuntimeException.class)
                     .hasMessageContaining("DB connection lost");
         }
@@ -213,24 +228,24 @@ class PaymentServiceEdgeCaseTest {
         void processPaymentPropagatesDbSaveException() {
             // Arrange
             Order order = orderInStatus(1L, OrderStatus.PROCESSING);
-            when(orderRepository.findById(1L)).thenReturn(Optional.of(order));
+            when(orderRepository.findForUpdateById(1L)).thenReturn(Optional.of(order));
             when(mockRandom.nextInt(10)).thenReturn(5); // success path
             when(orderRepository.save(any())).thenThrow(new RuntimeException("Disk full"));
 
             // Act & Assert
-            assertThatThrownBy(() -> paymentService.processPayment(1L))
+            assertThatThrownBy(() -> paymentService.processPayment(event(1L)))
                     .isInstanceOf(RuntimeException.class)
                     .hasMessageContaining("Disk full");
         }
 
         @Test
-        @DisplayName("markAsFailed should propagate DB exception on findById failure")
+        @DisplayName("markAsFailed should propagate DB exception on findForUpdateById failure")
         void markAsFailedPropagatesDbException() {
             // Arrange
-            when(orderRepository.findById(1L)).thenThrow(new RuntimeException("Timeout"));
+            when(orderRepository.findForUpdateById(1L)).thenThrow(new RuntimeException("Timeout"));
 
             // Act & Assert
-            assertThatThrownBy(() -> paymentService.markAsFailed(1L))
+            assertThatThrownBy(() -> paymentService.markAsFailed(event(1L)))
                     .isInstanceOf(RuntimeException.class)
                     .hasMessageContaining("Timeout");
         }

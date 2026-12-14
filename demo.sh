@@ -2,13 +2,20 @@
 
 # ── Flags ─────────────────────────────────────────────────────────────────────
 DLQ_DEMO=false
+REPLAY_ONLY=false
 for arg in "$@"; do
     [ "$arg" = "--dlq-demo" ] && DLQ_DEMO=true
+    [ "$arg" = "--replay-only" ] && REPLAY_ONLY=true
 done
 
 # ── Config ────────────────────────────────────────────────────────────────────
-BASE="http://localhost:8080"
-RUN_ID=$(date +%s)   # unique per run - keeps idempotency keys fresh
+PORT=${PAYFLOW_PORT:-8080}
+if [[ ! "$PORT" =~ ^[0-9]{1,5}$ ]]; then
+    echo "PAYFLOW_PORT must be a local port number" >&2
+    exit 1
+fi
+BASE="http://localhost:$PORT"
+RUN_ID=$(python3 -c 'import uuid; print(uuid.uuid4())') || exit 1
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 section() { echo -e "\n━━━ $1 ━━━\n"; }
@@ -28,7 +35,7 @@ if [ "$HEALTH" != "UP" ]; then
     fail "Stack not ready (got: '$HEALTH'). Run: docker compose up -d --build"
     exit 1
 fi
-ok "Stack is UP - PostgreSQL, RabbitMQ, Keycloak, Zipkin all healthy"
+ok "PayFlow health check passed"
 
 # ── 2. Authenticate ───────────────────────────────────────────────────────────
 section "2. AUTHENTICATE - GET A TOKEN FROM KEYCLOAK"
@@ -42,20 +49,31 @@ if [ -z "$TOKEN" ]; then
     fail "Token fetch failed - is the stack fully up?"
     exit 1
 fi
-ok "JWT acquired: ${TOKEN:0:60}..."
+ok "JWT acquired"
 
 AUTH="Authorization: Bearer $TOKEN"
+
+submit_checkout() {
+    local amount=$1 expected=$2 result status
+    result=$(curl -sS --max-time 15 -w '\n%{http_code}' "$BASE/orders" \
+        -H "$AUTH" -H "Idempotency-Key: demo-happy-$RUN_ID" \
+        -H "Content-Type: application/json" \
+        -d "{\"amount\":$amount,\"currency\":\"GBP\"}") || exit 1
+    status=${result##*$'\n'}
+    RESPONSE=${result%$'\n'*}
+    echo "$RESPONSE" | json
+    if [ "$status" != "$expected" ]; then
+        fail "Expected HTTP $expected for GBP $amount, got $status"
+        exit 1
+    fi
+    ok "HTTP $status for GBP $amount"
+}
 
 # ── 3. Normal Flow ───────────────────────────────────────────────────────────
 section "3. NORMAL FLOW - CREATE ORDER AND WAIT FOR PAYMENT"
 step "POST /orders"
-RESPONSE=$(curl -s -X POST "$BASE/orders" \
-    -H "$AUTH" \
-    -H "Idempotency-Key: demo-happy-$RUN_ID" \
-    -H "Content-Type: application/json" \
-    -d '{"amount": 49.99, "currency": "GBP"}')
-echo "$RESPONSE" | json
-ORDER_ID=$(echo "$RESPONSE" | field id)
+submit_checkout 70.77 201
+ORDER_ID=$(echo "$RESPONSE" | field id) || exit 1
 ok "Order $ORDER_ID created - RabbitMQ will process this asynchronously"
 
 echo ""
@@ -67,22 +85,29 @@ for i in $(seq 1 15); do
     printf "  [%2ds] %s\n" "$i" "$STATUS"
     [ "$STATUS" = "PAID" ] || [ "$STATUS" = "FAILED" ] && break
 done
-ok "Final status: $STATUS"
+if [ "$STATUS" = "PAID" ] || [ "$STATUS" = "FAILED" ]; then
+    ok "Final status: $STATUS"
+else
+    step "No final status received yet. Check GET /orders/$ORDER_ID again later."
+fi
 
 # ── 4. Idempotency ────────────────────────────────────────────────────────────
-section "4. IDEMPOTENCY - NO DUPLICATE CHARGES ON RETRY"
+section "4. IDEMPOTENCY - SAME KEY, SAME PAYMENT?"
 step "Sending the exact same request again with Idempotency-Key: demo-happy-$RUN_ID"
-RESPONSE2=$(curl -s -X POST "$BASE/orders" \
-    -H "$AUTH" \
-    -H "Idempotency-Key: demo-happy-$RUN_ID" \
-    -H "Content-Type: application/json" \
-    -d '{"amount": 49.99, "currency": "GBP"}')
-echo "$RESPONSE2" | json
-ID2=$(echo "$RESPONSE2" | field id)
+submit_checkout 70.77 201
+ID2=$(echo "$RESPONSE" | field id) || exit 1
 if [ "$ORDER_ID" = "$ID2" ]; then
-    ok "Same order returned (id=$ORDER_ID) - duplicate safely ignored, no double charge"
+    ok "Same order returned (id=$ORDER_ID)"
 else
     fail "Different IDs - idempotency broken"
+    exit 1
+fi
+
+step "Changing only the amount and reusing the same key"
+submit_checkout 77.77 409
+ok "Conflicting request rejected"
+if [ "$REPLAY_ONLY" = "true" ]; then
+    exit 0
 fi
 
 # ── 5. Validation ─────────────────────────────────────────────────────────────
@@ -176,8 +201,8 @@ if [ "$DLQ_DEMO" = "true" ]; then
     echo "  1. App-level: 3 payment attempts per delivery, 500ms apart"
     echo "  2. Message-level: after 3 failures, the message routes to the DLQ,"
     echo "     waits 5s, then returns to payment.queue"
-    echo "  3. The DLQ cycle repeats 3 times: 3 x 3 = 9 attempts total"
-    echo "  4. Then the order is permanently marked FAILED (~20-40s)"
+    echo "  3. Three cycles allow up to 9 attempts. An open breaker can skip attempts."
+    echo "  4. The next delivery marks the order FAILED."
     echo ""
 
     step "Polling order status and circuit breaker state live..."
@@ -221,10 +246,10 @@ if [ "$DLQ_DEMO" = "true" ]; then
 else
     step "Payment processing has a 10% failure rate (simulated gateway instability)."
     echo "  When a payment fails:"
-    echo "  1. @Retry retries 3x within the same RabbitMQ delivery (500ms between each)"
+    echo "  1. @Retry allows 3 attempts per delivery (500ms between each)"
     echo "  2. If all retries fail → AmqpRejectAndDontRequeueException → message goes to DLQ"
     echo "  3. DLQ holds the message for 5s → routes back to payment.queue"
-    echo "  4. After 3 RabbitMQ deliveries (9 total attempts) → order marked FAILED"
+    echo "  4. After 3 rejections (up to 9 attempts), the next delivery marks the order FAILED"
     echo ""
     step "Run with --dlq-demo flag to see this live"
     echo "  ./demo.sh --dlq-demo"

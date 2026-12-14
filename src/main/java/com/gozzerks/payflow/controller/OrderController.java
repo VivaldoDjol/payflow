@@ -14,6 +14,7 @@ import io.swagger.v3.oas.annotations.responses.ApiResponses;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
@@ -40,7 +41,7 @@ public class OrderController {
     @ApiResponses({
             @ApiResponse(
                     responseCode = "201",
-                    description = "Order created successfully",
+                    description = "New order or current state of an order matching the key, amount and currency",
                     content = @Content(
                             mediaType = "application/json",
                             schema = @Schema(implementation = OrderResponse.class),
@@ -86,11 +87,15 @@ public class OrderController {
             ),
             @ApiResponse(responseCode = "401", description = "Missing or invalid JWT token", content = @Content),
             @ApiResponse(responseCode = "403", description = "Token lacks orders:write scope", content = @Content),
+            @ApiResponse(responseCode = "409",
+                    description = "Idempotency-Key already used with a different amount or currency",
+                    content = @Content(mediaType = "application/problem+json",
+                            schema = @Schema(implementation = ProblemDetail.class))),
             @ApiResponse(responseCode = "429", description = "Rate limit exceeded", content = @Content)
     })
     public ResponseEntity<OrderResponse> createOrder(
             @Parameter(
-                    description = "Idempotency key to ensure duplicate requests don't create multiple orders",
+                    description = "Reuse for retries of the same payment. Amounts are rounded half up to four decimal places.",
                     example = "order-2023-06-15-abc123"
             )
             @RequestHeader(name = "Idempotency-Key", required = false) String idempotencyKey,

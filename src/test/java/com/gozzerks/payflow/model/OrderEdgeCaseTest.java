@@ -90,7 +90,7 @@ class OrderEdgeCaseTest {
         @DisplayName("New order should have non-null createdAt timestamp")
         void newOrderShouldHaveCreatedAt() {
             // Arrange
-            Instant before = Instant.now();
+            Instant before = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
             Order order = new Order();
             Instant after = Instant.now();
 

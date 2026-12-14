@@ -14,7 +14,7 @@ spring:
   jpa:
     database-platform: org.hibernate.dialect.PostgreSQLDialect
     hibernate:
-      ddl-auto: create-drop  # Might have to change for 'validate' later
+      ddl-auto: update  # Preserve local orders across restarts, as in Docker Compose.
     show-sql: true
     open-in-view: false
   rabbitmq:

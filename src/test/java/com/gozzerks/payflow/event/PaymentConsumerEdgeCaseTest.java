@@ -5,11 +5,11 @@ import com.gozzerks.payflow.exception.OrderNotFoundException;
 import com.gozzerks.payflow.exception.PaymentGatewayException;
 import com.gozzerks.payflow.service.PaymentService;
 import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.amqp.AmqpRejectAndDontRequeueException;
@@ -31,8 +31,15 @@ class PaymentConsumerEdgeCaseTest {
     @Mock
     private PaymentService paymentService;
 
-    @InjectMocks
+    @Mock
+    private DemoWorkerTrace trace;
+
     private PaymentConsumer paymentConsumer;
+
+    @BeforeEach
+    void setUp() {
+        paymentConsumer = new PaymentConsumer(paymentService, trace);
+    }
 
     private static final PaymentRequestedEvent SAMPLE_EVENT =
             new PaymentRequestedEvent(1L, new BigDecimal("29.99"), "GBP", "test-key");
@@ -56,14 +63,14 @@ class PaymentConsumerEdgeCaseTest {
                             "reason", "rejected",
                             "count", 2L)
             ));
-            doNothing().when(paymentService).processPayment(1L);
+            doNothing().when(paymentService).processPayment(SAMPLE_EVENT);
 
             // Act & Assert
             assertThatCode(() -> paymentConsumer.handlePaymentRequest(SAMPLE_EVENT, message))
                     .doesNotThrowAnyException();
 
-            verify(paymentService).processPayment(1L);
-            verify(paymentService, never()).markAsFailed(anyLong());
+            verify(paymentService).processPayment(SAMPLE_EVENT);
+            verify(paymentService, never()).markAsFailed(any());
         }
 
         @Test
@@ -80,8 +87,8 @@ class PaymentConsumerEdgeCaseTest {
             paymentConsumer.handlePaymentRequest(SAMPLE_EVENT, message);
 
             // Assert
-            verify(paymentService).markAsFailed(1L);
-            verify(paymentService, never()).processPayment(anyLong());
+            verify(paymentService).markAsFailed(SAMPLE_EVENT);
+            verify(paymentService, never()).processPayment(any());
         }
 
         @Test
@@ -98,8 +105,8 @@ class PaymentConsumerEdgeCaseTest {
             paymentConsumer.handlePaymentRequest(SAMPLE_EVENT, message);
 
             // Assert
-            verify(paymentService).markAsFailed(1L);
-            verify(paymentService, never()).processPayment(anyLong());
+            verify(paymentService).markAsFailed(SAMPLE_EVENT);
+            verify(paymentService, never()).processPayment(any());
         }
 
         @Test
@@ -111,14 +118,14 @@ class PaymentConsumerEdgeCaseTest {
                             "reason", "rejected",
                             "count", 0L)
             ));
-            doNothing().when(paymentService).processPayment(1L);
+            doNothing().when(paymentService).processPayment(SAMPLE_EVENT);
 
             // Act
             paymentConsumer.handlePaymentRequest(SAMPLE_EVENT, message);
 
             // Assert
-            verify(paymentService).processPayment(1L);
-            verify(paymentService, never()).markAsFailed(anyLong());
+            verify(paymentService).processPayment(SAMPLE_EVENT);
+            verify(paymentService, never()).markAsFailed(any());
         }
     }
 
@@ -132,13 +139,13 @@ class PaymentConsumerEdgeCaseTest {
             // Arrange
             Message message = MessageBuilder.withBody(new byte[0]).build();
             // No x-death header at all
-            doNothing().when(paymentService).processPayment(1L);
+            doNothing().when(paymentService).processPayment(SAMPLE_EVENT);
 
             // Act
             paymentConsumer.handlePaymentRequest(SAMPLE_EVENT, message);
 
             // Assert
-            verify(paymentService).processPayment(1L);
+            verify(paymentService).processPayment(SAMPLE_EVENT);
         }
 
         @Test
@@ -146,13 +153,13 @@ class PaymentConsumerEdgeCaseTest {
         void shouldReturnZeroWhenXDeathIsEmpty() {
             // Arrange
             Message message = messageWithXDeath(List.of());
-            doNothing().when(paymentService).processPayment(1L);
+            doNothing().when(paymentService).processPayment(SAMPLE_EVENT);
 
             // Act
             paymentConsumer.handlePaymentRequest(SAMPLE_EVENT, message);
 
             // Assert
-            verify(paymentService).processPayment(1L);
+            verify(paymentService).processPayment(SAMPLE_EVENT);
         }
 
         @Test
@@ -164,14 +171,14 @@ class PaymentConsumerEdgeCaseTest {
                             "reason", "rejected",
                             "count", 10L)
             ));
-            doNothing().when(paymentService).processPayment(1L);
+            doNothing().when(paymentService).processPayment(SAMPLE_EVENT);
 
             // Act
             paymentConsumer.handlePaymentRequest(SAMPLE_EVENT, message);
 
             // Assert - 10 retries on other queue are ignored → retry count = 0
-            verify(paymentService).processPayment(1L);
-            verify(paymentService, never()).markAsFailed(anyLong());
+            verify(paymentService).processPayment(SAMPLE_EVENT);
+            verify(paymentService, never()).markAsFailed(any());
         }
 
         @Test
@@ -183,13 +190,13 @@ class PaymentConsumerEdgeCaseTest {
                             "reason", "expired",
                             "count", 10L)
             ));
-            doNothing().when(paymentService).processPayment(1L);
+            doNothing().when(paymentService).processPayment(SAMPLE_EVENT);
 
             // Act
             paymentConsumer.handlePaymentRequest(SAMPLE_EVENT, message);
 
             // Assert - "expired" reason is ignored → retry count = 0
-            verify(paymentService).processPayment(1L);
+            verify(paymentService).processPayment(SAMPLE_EVENT);
         }
 
         @Test
@@ -209,8 +216,8 @@ class PaymentConsumerEdgeCaseTest {
             paymentConsumer.handlePaymentRequest(SAMPLE_EVENT, message);
 
             // Assert - sum = 3 = MAX_RETRIES → should mark as failed
-            verify(paymentService).markAsFailed(1L);
-            verify(paymentService, never()).processPayment(anyLong());
+            verify(paymentService).markAsFailed(SAMPLE_EVENT);
+            verify(paymentService, never()).processPayment(any());
         }
 
         @Test
@@ -228,14 +235,14 @@ class PaymentConsumerEdgeCaseTest {
                             "reason", "expired",
                             "count", 5L)
             ));
-            doNothing().when(paymentService).processPayment(1L);
+            doNothing().when(paymentService).processPayment(SAMPLE_EVENT);
 
             // Act
             paymentConsumer.handlePaymentRequest(SAMPLE_EVENT, message);
 
             // Assert - only 1 matching entry with count 1 → still below MAX_RETRIES
-            verify(paymentService).processPayment(1L);
-            verify(paymentService, never()).markAsFailed(anyLong());
+            verify(paymentService).processPayment(SAMPLE_EVENT);
+            verify(paymentService, never()).markAsFailed(any());
         }
     }
 
@@ -249,7 +256,7 @@ class PaymentConsumerEdgeCaseTest {
             // Arrange
             Message message = MessageBuilder.withBody(new byte[0]).build();
             doThrow(mock(CallNotPermittedException.class))
-                    .when(paymentService).processPayment(1L);
+                    .when(paymentService).processPayment(SAMPLE_EVENT);
 
             // Act & Assert
             assertThatThrownBy(() -> paymentConsumer.handlePaymentRequest(SAMPLE_EVENT, message))
@@ -262,7 +269,7 @@ class PaymentConsumerEdgeCaseTest {
             // Arrange
             Message message = MessageBuilder.withBody(new byte[0]).build();
             doThrow(new RuntimeException("Unexpected"))
-                    .when(paymentService).processPayment(1L);
+                    .when(paymentService).processPayment(SAMPLE_EVENT);
 
             // Act & Assert
             assertThatThrownBy(() -> paymentConsumer.handlePaymentRequest(SAMPLE_EVENT, message))
@@ -275,7 +282,7 @@ class PaymentConsumerEdgeCaseTest {
             // Arrange
             Message message = MessageBuilder.withBody(new byte[0]).build();
             doThrow(new PaymentGatewayException("Gateway timeout"))
-                    .when(paymentService).processPayment(1L);
+                    .when(paymentService).processPayment(SAMPLE_EVENT);
 
             // Act & Assert
             assertThatThrownBy(() -> paymentConsumer.handlePaymentRequest(SAMPLE_EVENT, message))
@@ -289,8 +296,8 @@ class PaymentConsumerEdgeCaseTest {
     class MarkAsFailedFailure {
 
         @Test
-        @DisplayName("If markAsFailed throws, exception should propagate")
-        void markAsFailedExceptionShouldPropagate() {
+        @DisplayName("Acknowledge an exhausted delivery for a deleted order")
+        void deletedOrderDoesNotRequeueForever() {
             // Arrange
             Message message = messageWithXDeath(List.of(
                     Map.of("queue", RabbitMQConfig.PAYMENT_QUEUE,
@@ -298,12 +305,20 @@ class PaymentConsumerEdgeCaseTest {
                             "count", (long) RabbitMQConfig.MAX_RETRIES)
             ));
             doThrow(new OrderNotFoundException("Order not found with ID: 1"))
-                    .when(paymentService).markAsFailed(1L);
+                    .when(paymentService).markAsFailed(SAMPLE_EVENT);
 
-            // Act & Assert - this throws and the message will be requeued or lost
+            assertThatCode(() -> paymentConsumer.handlePaymentRequest(SAMPLE_EVENT, message))
+                    .doesNotThrowAnyException();
+        }
+
+        @Test
+        void databaseFailureOnLastDeliveryUsesDelayedRetry() {
+            Message message = messageWithXDeath(List.of(Map.of("queue", RabbitMQConfig.PAYMENT_QUEUE,
+                    "reason", "rejected", "count", 3L)));
+            doThrow(new IllegalStateException("DB offline")).when(paymentService).markAsFailed(SAMPLE_EVENT);
             assertThatThrownBy(() -> paymentConsumer.handlePaymentRequest(SAMPLE_EVENT, message))
-                    .isInstanceOf(OrderNotFoundException.class)
-                    .hasMessageContaining("Order not found");
+                    .isInstanceOf(AmqpRejectAndDontRequeueException.class)
+                    .hasCauseInstanceOf(IllegalStateException.class);
         }
     }
 
@@ -318,28 +333,30 @@ class PaymentConsumerEdgeCaseTest {
             PaymentRequestedEvent event = new PaymentRequestedEvent(
                     42L, new BigDecimal("100.00"), "USD", "key-42");
             Message message = MessageBuilder.withBody(new byte[0]).build();
-            doNothing().when(paymentService).processPayment(42L);
+            doNothing().when(paymentService).processPayment(event);
 
             // Act
             paymentConsumer.handlePaymentRequest(event, message);
 
             // Assert
-            verify(paymentService).processPayment(42L);
+            verify(paymentService).processPayment(event);
         }
 
         @Test
-        @DisplayName("Event with null orderId should propagate NullPointerException")
+        @DisplayName("Discard incomplete events before retrying")
         void eventWithNullOrderId() {
-            // Arrange
-            PaymentRequestedEvent event = new PaymentRequestedEvent(
-                    null, new BigDecimal("100.00"), "USD", "key-null");
-            Message message = MessageBuilder.withBody(new byte[0]).build();
-            doThrow(new OrderNotFoundException("Order not found with ID: null"))
-                    .when(paymentService).processPayment(null);
+            var event = new PaymentRequestedEvent(null, new BigDecimal("100.00"), "USD", "key-null");
+            paymentConsumer.handlePaymentRequest(event, MessageBuilder.withBody(new byte[0]).build());
+            verifyNoInteractions(paymentService);
+        }
 
-            // Act & Assert
-            assertThatThrownBy(() -> paymentConsumer.handlePaymentRequest(event, message))
-                    .isInstanceOf(AmqpRejectAndDontRequeueException.class);
+        @Test
+        void malformedDeathEntriesDoNotHideValidRetryCount() {
+            var message = MessageBuilder.withBody(new byte[0]).setHeader("x-death", List.of(
+                    "invalid", Map.of("queue", RabbitMQConfig.PAYMENT_QUEUE, "reason", "rejected", "count", "invalid"),
+                    Map.of("queue", RabbitMQConfig.PAYMENT_QUEUE, "reason", "rejected", "count", 3L))).build();
+            paymentConsumer.handlePaymentRequest(SAMPLE_EVENT, message);
+            verify(paymentService).markAsFailed(SAMPLE_EVENT);
         }
     }
 }

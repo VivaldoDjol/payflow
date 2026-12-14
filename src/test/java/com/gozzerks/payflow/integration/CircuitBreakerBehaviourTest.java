@@ -3,6 +3,7 @@ package com.gozzerks.payflow.integration;
 import com.gozzerks.payflow.config.TestSecurityConfig;
 import com.gozzerks.payflow.config.TestcontainersConfiguration;
 import com.gozzerks.payflow.exception.PaymentGatewayException;
+import com.gozzerks.payflow.event.PaymentRequestedEvent;
 import com.gozzerks.payflow.model.Order;
 import com.gozzerks.payflow.model.OrderStatus;
 import com.gozzerks.payflow.repository.OrderRepository;
@@ -52,6 +53,7 @@ class CircuitBreakerBehaviourTest {
         order.setStatus(OrderStatus.PROCESSING);
         Long orderId = orderRepository.save(order).getId();
 
+        var event = new PaymentRequestedEvent(orderId, order.getAmount(), order.getCurrency(), order.getIdempotencyKey());
         CircuitBreaker cb = circuitBreakerRegistry.circuitBreaker("paymentGateway");
         cb.reset();
         assertThat(cb.getState()).isEqualTo(CircuitBreaker.State.CLOSED);
@@ -61,7 +63,7 @@ class CircuitBreakerBehaviourTest {
         // the breaker (retry is the inner aspect), so after 5 calls at 100% failure it must open.
         for (int i = 0; i < 12 && cb.getState() == CircuitBreaker.State.CLOSED; i++) {
             try {
-                paymentService.processPayment(orderId);
+                paymentService.processPayment(event);
             } catch (PaymentGatewayException | CallNotPermittedException expected) {
                 // PaymentGatewayException = a recorded failure; CallNotPermitted = already open
             }

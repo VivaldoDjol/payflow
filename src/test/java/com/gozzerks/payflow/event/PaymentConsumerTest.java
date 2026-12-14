@@ -3,10 +3,10 @@ package com.gozzerks.payflow.event;
 import com.gozzerks.payflow.config.RabbitMQConfig;
 import com.gozzerks.payflow.exception.PaymentGatewayException;
 import com.gozzerks.payflow.service.PaymentService;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
@@ -28,8 +28,15 @@ class PaymentConsumerTest {
     @Mock
     private PaymentService paymentService;
 
-    @InjectMocks
+    @Mock
+    private DemoWorkerTrace trace;
+
     private PaymentConsumer paymentConsumer;
+
+    @BeforeEach
+    void setUp() {
+        paymentConsumer = new PaymentConsumer(paymentService, trace);
+    }
 
     @Test
     @DisplayName("Should process payment request successfully")
@@ -38,11 +45,11 @@ class PaymentConsumerTest {
                 1L, new BigDecimal("29.99"), "GBP", "test-key-123");
         Message message = MessageBuilder.withBody(new byte[0]).build();
 
-        doNothing().when(paymentService).processPayment(1L);
+        doNothing().when(paymentService).processPayment(event);
 
         paymentConsumer.handlePaymentRequest(event, message);
 
-        verify(paymentService, times(1)).processPayment(1L);
+        verify(paymentService, times(1)).processPayment(event);
     }
 
     @Test
@@ -53,14 +60,14 @@ class PaymentConsumerTest {
         Message message = MessageBuilder.withBody(new byte[0]).build();
 
         doThrow(new PaymentGatewayException("Payment gateway error"))
-                .when(paymentService).processPayment(1L);
+                .when(paymentService).processPayment(event);
 
         assertThatThrownBy(() -> paymentConsumer.handlePaymentRequest(event, message))
                 .isInstanceOf(AmqpRejectAndDontRequeueException.class)
                 .hasCauseInstanceOf(PaymentGatewayException.class)
                 .cause().hasMessageContaining("Payment gateway error");
 
-        verify(paymentService, times(1)).processPayment(1L);
+        verify(paymentService, times(1)).processPayment(event);
     }
 
     @Test
@@ -71,11 +78,11 @@ class PaymentConsumerTest {
                 expectedOrderId, new BigDecimal("100.00"), "USD", "test-key-456");
         Message message = MessageBuilder.withBody(new byte[0]).build();
 
-        doNothing().when(paymentService).processPayment(expectedOrderId);
+        doNothing().when(paymentService).processPayment(event);
 
         paymentConsumer.handlePaymentRequest(event, message);
 
-        verify(paymentService).processPayment(expectedOrderId);
+        verify(paymentService).processPayment(event);
         verifyNoMoreInteractions(paymentService);
     }
 
@@ -88,13 +95,13 @@ class PaymentConsumerTest {
         Throwable cause = new RuntimeException("upstream error");
 
         doThrow(new PaymentGatewayException("Payment gateway error", cause))
-                .when(paymentService).processPayment(1L);
+                .when(paymentService).processPayment(event);
 
         assertThatThrownBy(() -> paymentConsumer.handlePaymentRequest(event, message))
                 .isInstanceOf(AmqpRejectAndDontRequeueException.class)
                 .hasCauseInstanceOf(PaymentGatewayException.class);
 
-        verify(paymentService).processPayment(1L);
+        verify(paymentService).processPayment(event);
     }
 
     @Test
@@ -111,7 +118,7 @@ class PaymentConsumerTest {
 
         paymentConsumer.handlePaymentRequest(event, message);
 
-        verify(paymentService).processPayment(1L);
+        verify(paymentService).processPayment(event);
     }
 
     @Test
@@ -124,7 +131,7 @@ class PaymentConsumerTest {
 
         paymentConsumer.handlePaymentRequest(event, message);
 
-        verify(paymentService).processPayment(1L);
+        verify(paymentService).processPayment(event);
     }
 
     @Test
@@ -142,7 +149,7 @@ class PaymentConsumerTest {
 
         paymentConsumer.handlePaymentRequest(event, message);
 
-        verify(paymentService).markAsFailed(1L);
-        verify(paymentService, never()).processPayment(anyLong());
+        verify(paymentService).markAsFailed(event);
+        verify(paymentService, never()).processPayment(any());
     }
 }

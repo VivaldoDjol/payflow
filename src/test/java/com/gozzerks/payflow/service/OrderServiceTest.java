@@ -2,17 +2,18 @@ package com.gozzerks.payflow.service;
 
 import com.gozzerks.payflow.dto.CreateOrderRequest;
 import com.gozzerks.payflow.dto.OrderResponse;
+import com.gozzerks.payflow.event.DemoWorkerTrace;
 import com.gozzerks.payflow.event.PaymentRequestedEvent;
 import com.gozzerks.payflow.exception.OrderNotFoundException;
 import com.gozzerks.payflow.model.Order;
 import com.gozzerks.payflow.model.OrderStatus;
 import com.gozzerks.payflow.repository.OrderRepository;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
-import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
@@ -38,8 +39,15 @@ class OrderServiceTest {
     @Mock
     private RabbitTemplate rabbitTemplate;
 
-    @InjectMocks
+    @Mock
+    private DemoWorkerTrace trace;
+
     private OrderService orderService;
+
+    @BeforeEach
+    void setUp() {
+        orderService = new OrderService(orderRepository, rabbitTemplate, trace);
+    }
 
     @Nested
     @DisplayName("Create Order Tests")
@@ -59,7 +67,7 @@ class OrderServiceTest {
                 return order;
             });
 
-            Instant before = Instant.now();
+            Instant before = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
 
             // Act
             OrderResponse response = orderService.createOrder(request, idempotencyKey);

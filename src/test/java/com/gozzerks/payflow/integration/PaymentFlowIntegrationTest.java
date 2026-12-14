@@ -118,28 +118,31 @@ class PaymentFlowIntegrationTest {
             assertThat(firstResponse.getBody()).isNotNull();
             assertThat(secondResponse.getBody()).isNotNull();
             assertThat(firstResponse.getBody().id()).isEqualTo(secondResponse.getBody().id());
+            assertThat(secondResponse.getBody().createdAt()).isEqualTo(firstResponse.getBody().createdAt());
             assertThat(firstResponse.getBody().idempotencyKey()).isEqualTo(idempotencyKey);
             assertThat(secondResponse.getBody().idempotencyKey()).isEqualTo(idempotencyKey);
         }
 
         @Test
-        @DisplayName("Should prevent duplicate order even with different request body")
-        void shouldPreventDuplicateOrderWithDifferentBody() {
-            // Arrange
-            String idempotencyKey = "fixed-key-" + UUID.randomUUID();
-            CreateOrderRequest request1 = new CreateOrderRequest(new BigDecimal("100.00"), "GBP");
-            CreateOrderRequest request2 = new CreateOrderRequest(new BigDecimal("200.00"), "USD");
+        @DisplayName("A changed payment gets 409 and the original order remains retrievable")
+        void conflictingRetryPreservesOriginalOrder() {
+            String key = "conflict-" + UUID.randomUUID();
+            var original = new CreateOrderRequest(new BigDecimal("100.00"), "GBP");
+            Long id = createOrderAndGetId(original, key);
 
-            // Act
-            ResponseEntity<OrderResponse> firstResponse = createOrder(request1, idempotencyKey);
-            ResponseEntity<OrderResponse> secondResponse = createOrder(request2, idempotencyKey);
+            var changed = new CreateOrderRequest(new BigDecimal("200.00"), "GBP");
+            var conflict = createOrder(changed, key, ProblemDetail.class);
 
-            // Assert - Should return same order ignoring second request
-            assertThat(firstResponse.getBody()).isNotNull();
-            assertThat(secondResponse.getBody()).isNotNull();
-            assertThat(firstResponse.getBody().id()).isEqualTo(secondResponse.getBody().id());
-            assertThat(secondResponse.getBody().amount()).isEqualByComparingTo("100.00");
-            assertThat(secondResponse.getBody().currency()).isEqualTo("GBP");
+            assertThat(conflict.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+            assertThat(conflict.getHeaders().getContentType()).isEqualTo(MediaType.APPLICATION_PROBLEM_JSON);
+            assertThat(conflict.getBody()).isNotNull();
+            assertThat(conflict.getBody().getStatus()).isEqualTo(409);
+            assertThat(conflict.getBody().getTitle()).isEqualTo("Idempotency Key Conflict");
+            assertThat(conflict.getBody().getDetail()).contains("Idempotency-Key").doesNotContain(key);
+            assertThat(createOrderAndGetId(original, key)).isEqualTo(id);
+            OrderResponse stored = getOrderById(id);
+            assertThat(stored.amount()).isEqualByComparingTo(original.amount());
+            assertThat(stored.currency()).isEqualTo(original.currency());
         }
 
         @Test
@@ -338,6 +341,10 @@ class PaymentFlowIntegrationTest {
     }
 
     private ResponseEntity<OrderResponse> createOrder(CreateOrderRequest request, String idempotencyKey) {
+        return createOrder(request, idempotencyKey, OrderResponse.class);
+    }
+
+    private <T> ResponseEntity<T> createOrder(CreateOrderRequest request, String idempotencyKey, Class<T> responseType) {
         HttpHeaders headers = new HttpHeaders();
         headers.setContentType(MediaType.APPLICATION_JSON);
         headers.setBearerAuth(TestJwtTokenFactory.generateToken("orders:write"));
@@ -350,7 +357,7 @@ class PaymentFlowIntegrationTest {
                 "http://localhost:" + port + "/orders",
                 HttpMethod.POST,
                 entity,
-                OrderResponse.class
+                responseType
         );
     }
 

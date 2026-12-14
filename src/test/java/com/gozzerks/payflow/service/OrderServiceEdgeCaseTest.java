@@ -2,20 +2,25 @@ package com.gozzerks.payflow.service;
 
 import com.gozzerks.payflow.dto.CreateOrderRequest;
 import com.gozzerks.payflow.dto.OrderResponse;
+import com.gozzerks.payflow.event.DemoWorkerTrace;
 import com.gozzerks.payflow.event.PaymentRequestedEvent;
+import com.gozzerks.payflow.exception.IdempotencyConflictException;
 import com.gozzerks.payflow.model.Order;
 import com.gozzerks.payflow.model.OrderStatus;
 import com.gozzerks.payflow.repository.OrderRepository;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
-import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.amqp.AmqpException;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
+import org.springframework.dao.DataIntegrityViolationException;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -39,14 +44,21 @@ class OrderServiceEdgeCaseTest {
     @Mock
     private RabbitTemplate rabbitTemplate;
 
-    @InjectMocks
+    @Mock
+    private DemoWorkerTrace trace;
+
     private OrderService orderService;
 
+    @BeforeEach
+    void setUp() {
+        orderService = new OrderService(orderRepository, rabbitTemplate, trace);
+    }
+
     // ─── Helper ───
-    private void stubSaveWithId(long id) {
+    private void stubSave() {
         when(orderRepository.save(any(Order.class))).thenAnswer(invocation -> {
             Order o = invocation.getArgument(0);
-            o.setId(id);
+            o.setId(1L);
             return o;
         });
     }
@@ -61,7 +73,7 @@ class OrderServiceEdgeCaseTest {
             // Arrange
             CreateOrderRequest request = new CreateOrderRequest(new BigDecimal("0.01"), "GBP");
             when(orderRepository.findByIdempotencyKey("min-key")).thenReturn(Optional.empty());
-            stubSaveWithId(1L);
+            stubSave();
 
             // Act
             OrderResponse response = orderService.createOrder(request, "min-key");
@@ -76,7 +88,7 @@ class OrderServiceEdgeCaseTest {
             // Arrange
             CreateOrderRequest request = new CreateOrderRequest(new BigDecimal("177777.7777"), "GBP");
             when(orderRepository.findByIdempotencyKey("max-key")).thenReturn(Optional.empty());
-            stubSaveWithId(1L);
+            stubSave();
 
             // Act
             OrderResponse response = orderService.createOrder(request, "max-key");
@@ -91,7 +103,7 @@ class OrderServiceEdgeCaseTest {
             // Arrange - service only checks > 0, not the 0.01 DTO minimum; DTO catches it at the controller
             CreateOrderRequest request = new CreateOrderRequest(new BigDecimal("0.001"), "GBP");
             when(orderRepository.findByIdempotencyKey("tiny-key")).thenReturn(Optional.empty());
-            stubSaveWithId(1L);
+            stubSave();
 
             // Act
             OrderResponse response = orderService.createOrder(request, "tiny-key");
@@ -135,7 +147,7 @@ class OrderServiceEdgeCaseTest {
             // Arrange
             CreateOrderRequest request = new CreateOrderRequest(new BigDecimal("29.99999"), "GBP");
             when(orderRepository.findByIdempotencyKey("round-key")).thenReturn(Optional.empty());
-            stubSaveWithId(1L);
+            stubSave();
 
             // Act
             OrderResponse response = orderService.createOrder(request, "round-key");
@@ -150,7 +162,7 @@ class OrderServiceEdgeCaseTest {
             // Arrange
             CreateOrderRequest request = new CreateOrderRequest(new BigDecimal("29.99994"), "GBP");
             when(orderRepository.findByIdempotencyKey("round-down-key")).thenReturn(Optional.empty());
-            stubSaveWithId(1L);
+            stubSave();
 
             // Act
             OrderResponse response = orderService.createOrder(request, "round-down-key");
@@ -165,7 +177,7 @@ class OrderServiceEdgeCaseTest {
             // Arrange
             CreateOrderRequest request = new CreateOrderRequest(new BigDecimal("29.99995"), "GBP");
             when(orderRepository.findByIdempotencyKey("tie-key")).thenReturn(Optional.empty());
-            stubSaveWithId(1L);
+            stubSave();
 
             // Act
             OrderResponse response = orderService.createOrder(request, "tie-key");
@@ -181,7 +193,7 @@ class OrderServiceEdgeCaseTest {
             // Arrange
             CreateOrderRequest request = new CreateOrderRequest(new BigDecimal("100"), "GBP");
             when(orderRepository.findByIdempotencyKey("int-key")).thenReturn(Optional.empty());
-            stubSaveWithId(1L);
+            stubSave();
 
             // Act
             OrderResponse response = orderService.createOrder(request, "int-key");
@@ -197,7 +209,7 @@ class OrderServiceEdgeCaseTest {
             // Arrange
             CreateOrderRequest request = new CreateOrderRequest(new BigDecimal("1.123456789"), "GBP");
             when(orderRepository.findByIdempotencyKey("many-dec")).thenReturn(Optional.empty());
-            stubSaveWithId(1L);
+            stubSave();
 
             // Act
             OrderResponse response = orderService.createOrder(request, "many-dec");
@@ -231,7 +243,7 @@ class OrderServiceEdgeCaseTest {
             // Arrange
             CreateOrderRequest request = new CreateOrderRequest(new BigDecimal("10.00"), "gBp");
             when(orderRepository.findByIdempotencyKey("mix-key")).thenReturn(Optional.empty());
-            stubSaveWithId(1L);
+            stubSave();
 
             // Act
             OrderResponse response = orderService.createOrder(request, "mix-key");
@@ -247,7 +259,7 @@ class OrderServiceEdgeCaseTest {
             // so this would hit a DB constraint violation at persist time
             CreateOrderRequest request = new CreateOrderRequest(new BigDecimal("10.00"), "GBPOUND");
             when(orderRepository.findByIdempotencyKey("long-curr")).thenReturn(Optional.empty());
-            stubSaveWithId(1L);
+            stubSave();
 
             // Act
             OrderResponse response = orderService.createOrder(request, "long-curr");
@@ -262,7 +274,7 @@ class OrderServiceEdgeCaseTest {
             // Arrange
             CreateOrderRequest request = new CreateOrderRequest(new BigDecimal("10.00"), "G");
             when(orderRepository.findByIdempotencyKey("single-curr")).thenReturn(Optional.empty());
-            stubSaveWithId(1L);
+            stubSave();
 
             // Act
             OrderResponse response = orderService.createOrder(request, "single-curr");
@@ -283,7 +295,7 @@ class OrderServiceEdgeCaseTest {
             String key64 = "a".repeat(64);
             CreateOrderRequest request = new CreateOrderRequest(new BigDecimal("10.00"), "GBP");
             when(orderRepository.findByIdempotencyKey(key64)).thenReturn(Optional.empty());
-            stubSaveWithId(1L);
+            stubSave();
 
             // Act
             OrderResponse response = orderService.createOrder(request, key64);
@@ -312,7 +324,7 @@ class OrderServiceEdgeCaseTest {
             // Arrange
             CreateOrderRequest request = new CreateOrderRequest(new BigDecimal("10.00"), "GBP");
             when(orderRepository.findByIdempotencyKey("a")).thenReturn(Optional.empty());
-            stubSaveWithId(1L);
+            stubSave();
 
             // Act
             OrderResponse response = orderService.createOrder(request, "a");
@@ -327,7 +339,7 @@ class OrderServiceEdgeCaseTest {
             // Arrange
             CreateOrderRequest request = new CreateOrderRequest(new BigDecimal("10.00"), "GBP");
             when(orderRepository.findByIdempotencyKey("___")).thenReturn(Optional.empty());
-            stubSaveWithId(1L);
+            stubSave();
 
             // Act
             OrderResponse response = orderService.createOrder(request, "___");
@@ -342,7 +354,7 @@ class OrderServiceEdgeCaseTest {
             // Arrange
             CreateOrderRequest request = new CreateOrderRequest(new BigDecimal("10.00"), "GBP");
             when(orderRepository.findByIdempotencyKey("---")).thenReturn(Optional.empty());
-            stubSaveWithId(1L);
+            stubSave();
 
             // Act
             OrderResponse response = orderService.createOrder(request, "---");
@@ -393,7 +405,7 @@ class OrderServiceEdgeCaseTest {
             // Arrange
             CreateOrderRequest request = new CreateOrderRequest(new BigDecimal("10.00"), "GBP");
             when(orderRepository.findByIdempotencyKey(anyString())).thenReturn(Optional.empty());
-            stubSaveWithId(1L);
+            stubSave();
 
             // Act - empty string is blank → UUID generated
             OrderResponse response = orderService.createOrder(request, "");
@@ -408,7 +420,7 @@ class OrderServiceEdgeCaseTest {
             // Arrange
             CreateOrderRequest request = new CreateOrderRequest(new BigDecimal("10.00"), "GBP");
             when(orderRepository.findByIdempotencyKey(anyString())).thenReturn(Optional.empty());
-            stubSaveWithId(1L);
+            stubSave();
 
             // Act
             OrderResponse response = orderService.createOrder(request, "\t");
@@ -424,11 +436,11 @@ class OrderServiceEdgeCaseTest {
 
         @Test
         @DisplayName("RabbitMQ publish failure propagates out of createOrder")
-        void rabbitFailureShouldRollBackOrder() {
+        void publishFailurePropagatesAfterSave() {
             // Arrange
             CreateOrderRequest request = new CreateOrderRequest(new BigDecimal("10.00"), "GBP");
             when(orderRepository.findByIdempotencyKey("rabbit-fail")).thenReturn(Optional.empty());
-            stubSaveWithId(1L);
+            stubSave();
             doThrow(new AmqpException("Connection refused"))
                     .when(rabbitTemplate).convertAndSend(anyString(), anyString(), any(Object.class));
 
@@ -436,14 +448,43 @@ class OrderServiceEdgeCaseTest {
             assertThatThrownBy(() -> orderService.createOrder(request, "rabbit-fail"))
                     .isInstanceOf(AmqpException.class);
 
-            // The order was "saved" in the mock; in real life the transaction should roll back
+            // The repository save and broker publish are separate operations.
             verify(orderRepository).save(any(Order.class));
         }
     }
 
     @Nested
-    @DisplayName("Idempotency — duplicate key returns existing order unchanged")
+    @DisplayName("Idempotency — only matching payments can reuse a key")
     class IdempotencyBehavior {
+
+        @ParameterizedTest(name = "A retry of GBP 50 with {0} {1} must conflict")
+        @CsvSource({"50.00005, GBP", "50.00, EUR"})
+        void conflictingRetryDoesNotSaveOrPublish(String amount, String currency) {
+            Order existing = new Order(new BigDecimal("50.0000"), "GBP", "checkout");
+            when(orderRepository.findByIdempotencyKey("checkout")).thenReturn(Optional.of(existing));
+
+            var retry = new CreateOrderRequest(new BigDecimal(amount), currency);
+            assertThatThrownBy(() -> orderService.createOrder(retry, "checkout"))
+                    .isInstanceOf(IdempotencyConflictException.class);
+
+            verify(orderRepository, never()).save(any());
+            verifyNoInteractions(rabbitTemplate);
+        }
+
+        @Test
+        void losingAConcurrentInsertStillChecksTheWinningPayment() {
+            Order winner = new Order(new BigDecimal("50.0000"), "GBP", "race");
+            when(orderRepository.findByIdempotencyKey("race"))
+                    .thenReturn(Optional.empty()).thenReturn(Optional.of(winner));
+            when(orderRepository.save(any(Order.class)))
+                    .thenThrow(new DataIntegrityViolationException("duplicate idempotency_key"));
+
+            var request = new CreateOrderRequest(new BigDecimal("75.00"), "GBP");
+            assertThatThrownBy(() -> orderService.createOrder(request, "race"))
+                    .isInstanceOf(IdempotencyConflictException.class);
+
+            verifyNoInteractions(rabbitTemplate);
+        }
 
         @Test
         @DisplayName("Duplicate key should return original order status, not PROCESSING")
@@ -461,7 +502,7 @@ class OrderServiceEdgeCaseTest {
                     .thenReturn(Optional.of(existingOrder));
 
             // Act
-            CreateOrderRequest request = new CreateOrderRequest(new BigDecimal("999.99"), "EUR");
+            CreateOrderRequest request = new CreateOrderRequest(new BigDecimal("49.99999"), "usd");
             OrderResponse response = orderService.createOrder(request, "paid-order-key");
 
             // Assert - returns the existing PAID order, not a new PROCESSING one
@@ -510,7 +551,7 @@ class OrderServiceEdgeCaseTest {
             // Arrange
             CreateOrderRequest request = new CreateOrderRequest(new BigDecimal("29.9"), "GBP");
             when(orderRepository.findByIdempotencyKey("event-key")).thenReturn(Optional.empty());
-            stubSaveWithId(1L);
+            stubSave();
 
             // Act
             orderService.createOrder(request, "event-key");
@@ -530,7 +571,7 @@ class OrderServiceEdgeCaseTest {
             // Arrange
             CreateOrderRequest request = new CreateOrderRequest(new BigDecimal("10.00"), "eur");
             when(orderRepository.findByIdempotencyKey("eur-key")).thenReturn(Optional.empty());
-            stubSaveWithId(1L);
+            stubSave();
 
             // Act
             orderService.createOrder(request, "eur-key");

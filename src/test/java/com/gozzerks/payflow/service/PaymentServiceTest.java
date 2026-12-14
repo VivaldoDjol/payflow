@@ -2,6 +2,8 @@ package com.gozzerks.payflow.service;
 
 import com.gozzerks.payflow.exception.OrderNotFoundException;
 import com.gozzerks.payflow.exception.PaymentGatewayException;
+import com.gozzerks.payflow.event.DemoWorkerTrace;
+import com.gozzerks.payflow.event.PaymentRequestedEvent;
 import com.gozzerks.payflow.model.Order;
 import com.gozzerks.payflow.model.OrderStatus;
 import com.gozzerks.payflow.repository.OrderRepository;
@@ -10,10 +12,8 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.test.util.ReflectionTestUtils;
 
 import java.math.BigDecimal;
 import java.util.Optional;
@@ -31,7 +31,9 @@ class PaymentServiceTest {
     @Mock
     private OrderRepository orderRepository;
 
-    @InjectMocks
+    @Mock
+    private DemoWorkerTrace trace;
+
     private PaymentService paymentService;
 
     @Mock
@@ -39,7 +41,7 @@ class PaymentServiceTest {
 
     @BeforeEach
     void setUp() {
-        ReflectionTestUtils.setField(paymentService, "random", mockRandom);
+        paymentService = new PaymentService(orderRepository, trace, 10, mockRandom);
     }
 
     @Nested
@@ -52,12 +54,15 @@ class PaymentServiceTest {
             Long orderId = 1L;
             Order order = new Order();
             order.setId(orderId);
+            order.setAmount(BigDecimal.TEN);
+            order.setCurrency("GBP");
             order.setStatus(OrderStatus.PROCESSING);
 
-            when(orderRepository.findById(orderId)).thenReturn(Optional.of(order));
+            var event = new PaymentRequestedEvent(orderId, order.getAmount(), order.getCurrency(), order.getIdempotencyKey());
+            when(orderRepository.findForUpdateById(orderId)).thenReturn(Optional.of(order));
             when(orderRepository.save(any(Order.class))).thenReturn(order);
 
-            paymentService.markAsFailed(orderId);
+            paymentService.markAsFailed(event);
 
             assertThat(order.getStatus()).isEqualTo(OrderStatus.FAILED);
             verify(orderRepository).save(order);
@@ -67,9 +72,10 @@ class PaymentServiceTest {
         @DisplayName("Should throw when order not found for markAsFailed")
         void shouldThrowWhenOrderNotFoundForMarkAsFailed() {
             Long nonExistentId = 999L;
-            when(orderRepository.findById(nonExistentId)).thenReturn(Optional.empty());
+            var event = new PaymentRequestedEvent(nonExistentId, BigDecimal.TEN, "GBP", "missing");
+            when(orderRepository.findForUpdateById(nonExistentId)).thenReturn(Optional.empty());
 
-            assertThatThrownBy(() -> paymentService.markAsFailed(nonExistentId))
+            assertThatThrownBy(() -> paymentService.markAsFailed(event))
                     .isInstanceOf(OrderNotFoundException.class)
                     .hasMessageContaining("Order not found with ID: 999");
 
@@ -93,12 +99,13 @@ class PaymentServiceTest {
             order.setIdempotencyKey("test-key-pay-success");
             order.setStatus(OrderStatus.PROCESSING);
 
-            when(orderRepository.findById(orderId)).thenReturn(Optional.of(order));
+            var event = new PaymentRequestedEvent(orderId, order.getAmount(), order.getCurrency(), order.getIdempotencyKey());
+            when(orderRepository.findForUpdateById(orderId)).thenReturn(Optional.of(order));
             when(mockRandom.nextInt(10)).thenReturn(5); // non-zero → success
             when(orderRepository.save(any(Order.class))).thenReturn(order);
 
             // Act
-            paymentService.processPayment(orderId);
+            paymentService.processPayment(event);
 
             // Assert
             assertThat(order.getStatus()).isEqualTo(OrderStatus.PAID);
@@ -117,11 +124,12 @@ class PaymentServiceTest {
             order.setIdempotencyKey("test-key-pay-fail");
             order.setStatus(OrderStatus.PROCESSING);
 
-            when(orderRepository.findById(orderId)).thenReturn(Optional.of(order));
+            var event = new PaymentRequestedEvent(orderId, order.getAmount(), order.getCurrency(), order.getIdempotencyKey());
+            when(orderRepository.findForUpdateById(orderId)).thenReturn(Optional.of(order));
             when(mockRandom.nextInt(10)).thenReturn(0); // zero → failure
 
             // Act & Assert
-            assertThatThrownBy(() -> paymentService.processPayment(orderId))
+            assertThatThrownBy(() -> paymentService.processPayment(event))
                     .isInstanceOf(PaymentGatewayException.class)
                     .hasMessage("Payment gateway error");
 
@@ -134,10 +142,11 @@ class PaymentServiceTest {
         void shouldThrowWhenOrderNotFound() {
             // Arrange
             Long nonExistentId = 999L;
-            when(orderRepository.findById(nonExistentId)).thenReturn(Optional.empty());
+            var event = new PaymentRequestedEvent(nonExistentId, BigDecimal.TEN, "GBP", "missing");
+            when(orderRepository.findForUpdateById(nonExistentId)).thenReturn(Optional.empty());
 
             // Act & Assert
-            assertThatThrownBy(() -> paymentService.processPayment(nonExistentId))
+            assertThatThrownBy(() -> paymentService.processPayment(event))
                     .isInstanceOf(OrderNotFoundException.class)
                     .hasMessageContaining("Order not found with ID: 999");
 

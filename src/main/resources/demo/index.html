@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>PayFlow | Payment demo</title>
+    <link rel="stylesheet" href="/demo/demo.css">
+    <script src="/demo/demo.js" defer></script>
+</head>
+<body>
+<header>
+    <strong>PayFlow</strong>
+    <a href="/swagger-ui/index.html">View API in Swagger ↗</a>
+</header>
+<main>
+    <h1>What happens after checkout?</h1>
+    <p class="intro">A synchronous checkout waits for the payment gateway. PayFlow returns an order ID first
+        and lets a background worker handle the payment.</p>
+    <div class="dashboard">
+        <section class="checkout">
+            <h2>Simulated checkout</h2>
+            <p class="price">£70.77</p>
+            <div class="choices">
+                <button data-scenario="SUCCESS">Run success</button>
+                <button data-scenario="FAILURE">Run failure</button>
+            </div>
+            <p id="hint">Choose a gateway that approves the payment or one that stays offline through every retry.</p>
+            <div id="order" hidden>
+                <dl class="receipt">
+                    <div><dt>Order ID</dt><dd id="original"></dd></div>
+                    <div><dt>API response</dt><dd id="receipt"></dd></div>
+                    <div><dt>Current status</dt><dd id="status"></dd></div>
+                </dl>
+                <p id="outcome" role="status"></p>
+                <button id="retry" class="secondary">Retry the same request</button>
+                <p id="comparison" role="status">Resend the same checkout request to test duplicate handling.</p>
+            </div>
+            <p id="message" role="alert"></p>
+            <noscript>Enable JavaScript to run the demo.</noscript>
+        </section>
+        <section class="activity">
+            <h2>Background activity</h2>
+            <ol id="preview">
+                <li><strong>Save the order</strong>PostgreSQL records the order as PROCESSING.</li>
+                <li><strong>Queue the payment</strong>RabbitMQ delivers the request to a worker.</li>
+                <li><strong>Contact the gateway</strong>If the gateway is down, the worker retries. RabbitMQ delays the next delivery if the errors continue.</li>
+                <li><strong>Record the result</strong>The worker saves PAID after approval or FAILED when it runs out of retries.</li>
+            </ol>
+            <div id="progress" hidden>
+                <dl class="counters">
+                    <div><dt>Gateway attempts</dt><dd id="attempts">0</dd></div>
+                    <div><dt>Gateway errors</dt><dd id="errors">0</dd></div>
+                    <div><dt>Redeliveries</dt><dd id="deliveries">0</dd></div>
+                </dl>
+                <div id="journey" hidden>
+                    <div class="route">
+                        <div class="marker"><strong id="hop-count"></strong><time id="hop-time"></time></div>
+                        <div class="hop">
+                            <strong id="hop-from"></strong>
+                            <span aria-label="to">→</span>
+                            <strong id="hop-to"></strong>
+                        </div>
+                        <p id="hop-caption"></p>
+                    </div>
+                    <div class="controls">
+                        <button id="previous" aria-label="Previous hop">←</button>
+                        <button id="play">Pause replay</button>
+                        <button id="next" aria-label="Next hop">→</button>
+                        <button id="latest">Latest hop</button>
+                    </div>
+                    <details>
+                        <summary>Full event history</summary>
+                        <ol id="events"></ol>
+                    </details>
+                </div>
+                <p id="poll-error" role="status"></p>
+                <button id="refresh" class="secondary" hidden>Check progress again</button>
+            </div>
+        </section>
+    </div>
+</main>
+</body>
+</html>

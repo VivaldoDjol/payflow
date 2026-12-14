@@ -1,465 +1,176 @@
-# PayFlow - Async Payment Processing System
+# PayFlow · Asynchronous Payment Processing
 
 [![CI](https://github.com/VivaldoDjol/payflow/actions/workflows/ci.yml/badge.svg)](https://github.com/VivaldoDjol/payflow/actions/workflows/ci.yml)
 
-An idempotent, fault-tolerant payment order service built with **Java 21**, **Spring Boot 3.4.5**, and **RabbitMQ**. Orders are accepted synchronously over HTTP and processed asynchronously through a message-driven pipeline with circuit breaker protection, automatic retries, and dead-letter queue recovery.
+PayFlow uses **Java 21, Spring Boot, PostgreSQL and RabbitMQ** to process orders in the background. The gateway simulates payment approvals and failures. No real money moves.
 
----
+You click **Pay** and the connection drops before you see a receipt. Did the order go through? Is it safe to try again?
 
-## Architecture
+I built PayFlow to explore how a checkout handles retries at two different points. At the API, an idempotency key lets the client recover the original order. In the worker, a database lock protects the payment decision if RabbitMQ delivers a message twice. The browser demo lets you follow both sides of the checkout, from the first HTTP response to the final database commit.
 
-```mermaid
-flowchart TD
-    Client(["Client"])
+[Run the demo](#run-the-demo) · [Follow an order](#follow-an-order) · [Use the API](#use-the-api) · [Explore the tests](#testing-and-delivery) · [Limitations](#current-limitations)
 
-    subgraph sync["Synchronous · HTTP request"]
-        Controller["OrderController<br/>@RateLimiter · 50 req/s"]
-        Service["OrderService"]
-    end
+## Run the demo
 
-    subgraph async["Asynchronous · RabbitMQ"]
-        Exchange{{"payment.exchange<br/>(TopicExchange)"}}
-        Queue[["payment.queue"]]
-        Consumer["PaymentConsumer"]
-        Payment["PaymentService<br/>@CircuitBreaker + @Retry"]
-        DLQ[["payment.dlq<br/>(5s TTL)"]]
-    end
-
-    DB[("PostgreSQL")]
-
-    Client -->|"POST /orders (JWT, Idempotency-Key)"| Controller
-    Controller -.->|"201 PROCESSING"| Client
-    Controller -->|"createOrder()"| Service
-    Service -->|"save PROCESSING"| DB
-    Service -->|"publish PaymentRequestedEvent"| Exchange
-
-    Exchange -->|"routing key"| Queue
-    Queue -->|"deliver"| Consumer
-    Consumer -->|"processPayment()"| Payment
-    Payment -->|"update PAID / FAILED"| DB
-    Consumer -->|"on failure (after 3 in-process retries)"| DLQ
-    DLQ -->|"re-route after TTL · up to 3 cycles, then FAILED"| Exchange
-```
-
-**Processing Flow:**
-
-1. `OrderController` receives `POST /orders`, rate-limited to 50 req/s. The `Idempotency-Key` header is optional - if omitted, a UUID is generated.
-2. `OrderService` checks for a duplicate idempotency key, saves the order as `PROCESSING`, and publishes a `PaymentRequestedEvent` to RabbitMQ.
-3. `PaymentConsumer` calls `PaymentService.processPayment()`, which retries 3x in-process (500ms apart) via `@Retry`, with a circuit breaker guarding the call. On success the order becomes `PAID`.
-4. If all in-process retries fail, the message is rejected to `payment.dlq` (5s TTL) and re-routed back to the main queue. After 3 such DLQ cycles (tracked via the `x-death` header), the order is permanently marked `FAILED`.
-
----
-
-## Tech Stack
-
-| Layer         | Technology                                            | Version                            |
-|---------------|-------------------------------------------------------|------------------------------------|
-| Language      | Java (LTS)                                            | 21                                 |
-| Framework     | Spring Boot                                           | 3.4.5                              |
-| Security      | OAuth2 Resource Server, Keycloak                      | Spring Security 6.4                |
-| Data          | Spring Data JPA, PostgreSQL                           | PostgreSQL 15 (16-alpine in tests) |
-| Messaging     | RabbitMQ (Spring AMQP)                                | RabbitMQ 3.13                      |
-| Resilience    | Resilience4j (Circuit Breaker, Retry, Rate Limiter)   | 2.4.0                              |
-| Tracing       | Micrometer + Brave + Zipkin                           | Boot-managed                       |
-| Testing       | JUnit 5, Mockito, Testcontainers, Awaitility, AssertJ | Testcontainers 1.21.4              |
-| Documentation | SpringDoc OpenAPI (Swagger UI)                        | 2.8.3                              |
-| Observability | Spring Boot Actuator, JSON logging (Logstash encoder) | 7.4                                |
-| CI/CD         | GitHub Actions, GitHub Container Registry             | -                                  |
-| Build         | Maven, Docker multi-stage                             | -                                  |
-
----
-
-## Features
-
-### Idempotent Order Creation
-Every `POST /orders` accepts an `Idempotency-Key` header (alphanumeric + `_-`, max 64 chars). If the key already exists, the original order is returned without creating a duplicate. If no key is provided, one is auto-generated. Enforced at both the application layer (`findByIdempotencyKey`) and the database layer (unique constraint).
-
-### Async Payment Processing
-Orders return immediately with `201 PROCESSING`. Payment logic runs asynchronously via RabbitMQ, decoupling the HTTP response time from payment gateway latency. The consumer updates the order status to `PAID` or `FAILED` once processing completes.
-
-### Dead-Letter Queue Retry Pattern
-Failed payments are rejected (not requeued) and routed to `payment.dlq` via a dead-letter exchange. The DLQ has a 5-second TTL, after which messages are re-routed back to the main queue for retry. Retry count is tracked via the RabbitMQ `x-death` header. After 3 DLQ cycles, the order is permanently marked as `FAILED`.
-
-### Resilience4j Fault Tolerance
-- **Circuit Breaker** on `PaymentService.processPayment()` - COUNT_BASED sliding window (10 calls), opens at 50% failure rate, auto-transitions to half-open after 30s. Only records `PaymentGatewayException`; ignores permanent errors like `IllegalArgumentException`.
-- **Retry** runs *inside* the circuit breaker (aspect order 2 inside order 1) - 3 attempts with 500ms wait, only retries `PaymentGatewayException`. Because the breaker is the outer aspect, it records one outcome per call (after retry finishes), so transient blips absorbed by retry never trip it - only failures that survive all 3 attempts count toward the failure rate.
-- **Rate Limiter** on `OrderController.createOrder()` - 50 requests per second with immediate rejection (0s timeout).
-
-### OAuth2/JWT Security
-Stateless JWT authentication via Keycloak. Scope-based authorisation:
-- `POST /orders` requires `orders:write`
-- `GET /orders/{id}` requires `orders:read`
-- Public endpoints: `/`, `/actuator/**`, `/swagger-ui/**`, `/v3/api-docs/**`
-
-### Distributed Tracing
-Full trace propagation from HTTP request through RabbitMQ to payment processing via Micrometer Tracing + Brave. Trace IDs appear in JSON-structured logs (via Logback MDC) and are exported to Zipkin for visualisation.
-
-### Structured JSON Logging
-All application logs are output as JSON via Logstash Logback Encoder, including `timestamp`, `level`, `service`, `thread`, `logger`, `message`, `exception`, and MDC fields (`traceId`, `spanId`).
-
----
-
-## API Reference
-
-### Authentication
-
-All `/orders` endpoints require a Bearer JWT issued by the Keycloak `payflow` realm. Keycloak's issuer is pinned to `http://localhost:8180` (via `KC_HOSTNAME_URL`), so a token works the same whether you fetch it from the host or from inside the Docker network. With the stack running, grab one for the pre-seeded test user via the password grant:
-
-```bash
-TOKEN=$(curl -s -X POST \
-  "http://localhost:8180/realms/payflow/protocol/openid-connect/token" \
-  -H "Content-Type: application/x-www-form-urlencoded" \
-  -d "grant_type=password&client_id=payflow-app&client_secret=payflow-dev-secret&username=testuser&password=testuser123&scope=openid orders:read orders:write" \
-  | python3 -c "import sys,json; print(json.load(sys.stdin)['access_token'])")
-
-curl -s http://localhost:8080/orders/1 -H "Authorization: Bearer $TOKEN"
-```
-
-Or in **Swagger UI**, click **Authorise** and sign in with client `payflow-app` / `payflow-dev-secret` and user `testuser` / `testuser123`.
-
-| Test credential | Value                                |
-|-----------------|--------------------------------------|
-| Realm           | `payflow`                            |
-| Client          | `payflow-app` / `payflow-dev-secret` |
-| User            | `testuser` / `testuser123`           |
-| Scopes          | `orders:read`, `orders:write`        |
-
-> The app validates tokens against Keycloak's JWKS (reachable in-network at `keycloak:8080`) while accepting the pinned `localhost:8180` issuer — so the same token is valid from the browser, the host, and the container.
-
-### Create Order
-
-```
-POST /orders
-```
-
-**Headers:**
-| Header | Required | Description |
-|---|---|---|
-| `Authorization` | Yes | `Bearer <JWT>` with `orders:write` scope |
-| `Idempotency-Key` | No | Unique key for idempotent creation (auto-generated if omitted) |
-| `Content-Type` | Yes | `application/json` |
-
-**Request Body:**
-```json
-{
-  "amount": 29.99,
-  "currency": "GBP"
-}
-```
-
-**Response `201 Created`:**
-```json
-{
-  "id": 1,
-  "amount": 29.99,
-  "currency": "GBP",
-  "status": "PROCESSING",
-  "idempotencyKey": "order-abc123",
-  "createdAt": "2026-03-28T10:30:00Z"
-}
-```
-
-### Get Order
-
-```
-GET /orders/{id}
-```
-
-**Headers:**
-| Header | Required | Description |
-|---|---|---|
-| `Authorization` | Yes | `Bearer <JWT>` with `orders:read` scope |
-
-**Response `200 OK`:**
-```json
-{
-  "id": 1,
-  "amount": 29.99,
-  "currency": "GBP",
-  "status": "PAID",
-  "idempotencyKey": "order-abc123",
-  "createdAt": "2026-03-28T10:30:00Z"
-}
-```
-
-### Error Responses
-
-All errors follow the RFC 9457 Problem Detail format:
-
-| Status | Title                  | When                                                            |
-|--------|------------------------|-----------------------------------------------------------------|
-| 400    | Invalid Request        | Validation failure, illegal argument, or missing path variable  |
-| 400    | Invalid Request Body   | Malformed or unreadable JSON                                    |
-| 400    | Type Mismatch          | Path/query parameter of the wrong type (e.g. `/orders/abc`)     |
-| 401    | Unauthorized           | Missing or invalid JWT *(from the security layer)*              |
-| 403    | Forbidden              | JWT lacks the required scope *(from the security layer)*        |
-| 404    | Order Not Found        | Order ID does not exist                                         |
-| 404    | Not Found              | Unknown route                                                   |
-| 405    | Method Not Allowed     | Unsupported HTTP method                                         |
-| 406    | Not Acceptable         | Requested response media type cannot be produced                |
-| 415    | Unsupported Media Type | Request body is not `application/json`                          |
-| 429    | Too Many Requests      | Rate limit exceeded (50 req/s)                                  |
-| 500    | Internal Server Error  | Unhandled server error                                          |
-
-**Example error response:**
-```json
-{
-  "title": "Invalid Request",
-  "status": 400,
-  "detail": "Validation failed",
-  "timestamp": "2026-03-28T10:30:00Z",
-  "errors": {
-    "amount": "Amount must be at least 0.01",
-    "currency": "Currency is required"
-  }
-}
-```
-
----
-
-## Getting Started
-
-### Prerequisites
-
-- **Docker** and **Docker Compose** (for infrastructure services)
-- **Java 21** (only if running outside Docker)
-
-### Option 1: Full Stack via Docker Compose
-
-Starts PostgreSQL, RabbitMQ, Keycloak, Zipkin, and the application:
+From the repository root, start the application and its dependencies with Docker Compose.
 
 ```bash
 docker compose up -d --build
 ```
 
-### Option 2: Infrastructure Only + Local App
+Once the [health check](http://localhost:8080/actuator/health) reports `UP`, open the [checkout demo](http://localhost:8080/demo). Each browser session gets one £70.77 order per scenario.
 
-Start only the dependencies:
+1. **Run success.** Watch the API return an order ID while the worker handles the payment. The timeline ends when PostgreSQL commits `PAID`.
+2. **Retry the same request.** Compare the order IDs. The API returns the original order without publishing another payment request.
+3. **Run failure.** Follow nine gateway attempts across four RabbitMQ deliveries. The last delivery records `FAILED`. Use the replay controls to inspect each step.
+
+The browser scenarios have predictable outcomes and bypass the shared circuit breaker. To try the authenticated API with the breaker enabled, run `./demo.sh --replay-only`. The script uses Bash, curl and Python 3 to fetch a Keycloak token and check three requests.
+
+| Checkout | HTTP response | What to look for |
+| --- | --- | --- |
+| £70.77 with a fresh key | `201 Created` | A new order ID |
+| £70.77 with the same key | `201 Created` | The same ID and creation time, possibly a newer status |
+| £77.77 with the same key | `409 Conflict` | The original payment remains unchanged |
+
+## Follow an order
+
+The HTTP endpoint and RabbitMQ listener run in the same Spring Boot application. For a new order, the client waits for the database save and the call to RabbitMQ to return. It can then use `GET /orders/{id}` to check the outcome while the worker handles gateway delays.
+
+```mermaid
+flowchart LR
+    Client -->|POST /orders| API[Order API]
+    API -->|Save PROCESSING| DB[(PostgreSQL)]
+    API -->|Publish payment request| Q[[payment.queue]]
+    API -.->|201 and order ID| Client
+    Q --> Worker[Payment worker]
+    Worker -->|Attempt payment| Gateway[Simulated gateway]
+    Worker -->|Commit PAID or FAILED| DB
+    Worker -->|Reject delivery| Delay[[payment.dlq]]
+    Delay -->|After 5 seconds| Q
+```
+
+### When two checkouts arrive together
+
+An initial lookup can tell [OrderService](src/main/java/com/gozzerks/payflow/service/OrderService.java) whether a key already exists. Two simultaneous requests can both see an empty result. PostgreSQL resolves the race through a unique constraint on the key.
+
+The request that loses the insert reads the winning row and compares the payment details, just as it would on an ordinary replay. If there is no winning row, the service propagates the database error. This keeps an unrelated integrity failure from looking like a successful checkout.
+
+The [concurrency test](src/test/java/com/gozzerks/payflow/integration/EdgeCaseIntegrationTest.java) sends ten requests with one key, split between £10 and £20. Either amount can win. Five callers should receive the same ID and the other five should receive `409`. **Counting database rows alone would miss a bug that returned nine server errors.**
+
+### When two workers see the same order
+
+Consider a worker approving a payment while another delivery has already exhausted its retries. Both could read `PROCESSING` and reach different decisions. The last write could turn an approved order into a failed one.
+
+[PaymentService](src/main/java/com/gozzerks/payflow/service/PaymentService.java) takes a [row lock](src/main/java/com/gozzerks/payflow/repository/OrderRepository.java) before checking the order. The second worker waits for the first transaction to finish, then skips an order already marked `PAID` or `FAILED`. It also checks the key, currency and amount in case an old message refers to a reused order ID.
+
+Holding a row lock is practical for a short simulation. A slow external gateway would tie up a database connection, and a rollback could never undo a charge the provider had already accepted. A real integration would need provider-side idempotency and a way to reconcile uncertain outcomes.
+
+### Why nine attempts take four deliveries
+
+Resilience4j retries a gateway error up to twice, with 500 ms between attempts. For API orders, the circuit breaker wraps those attempts, so a payment that succeeds on the third try counts as one successful call.
+
+If all three attempts fail, [PaymentConsumer](src/main/java/com/gozzerks/payflow/event/PaymentConsumer.java) rejects the delivery. [RabbitMQ](src/main/java/com/gozzerks/payflow/config/RabbitMQConfig.java) holds it in `payment.dlq` for five seconds before routing it back. The consumer counts rejections from `payment.queue` in the `x-death` history. Expiry in the delay queue does not count as another failure.
+
+| Delivery in the failure demo | Gateway attempts | Outcome |
+| --- | --- | --- |
+| Initial | 1–3 | Delay for five seconds |
+| First redelivery | 4–6 | Delay for five seconds |
+| Second redelivery | 7–9 | Delay for five seconds |
+| Third redelivery | None | Mark the unfinished order `FAILED` |
+
+If the final database write fails, the worker retries that write after the delay. If the order is missing or its details do not match, the worker logs and acknowledges the message. Repeating the same message cannot repair a missing order.
+
+## Use the API
+
+Spring Security validates bearer tokens issued by the local Keycloak realm. `POST /orders` requires `orders:write` and `GET /orders/{id}` requires `orders:read`. The browser demo uses a separate session and CSRF token.
+
+Generate the **idempotency key before sending the first request** and keep it across timeouts. Omitting it or sending a blank value generates a new UUID on each request. Keys accept up to 64 ASCII letters, digits, underscores or hyphens.
+
+The [request model](src/main/java/com/gozzerks/payflow/dto/CreateOrderRequest.java) accepts amounts from `0.01` to `177777.7777` and three uppercase currency letters. PayFlow rounds amounts to four decimal places with `HALF_UP` before comparison and publication. For example, GBP 70.77004 matches GBP 70.77, while GBP 70.77005 rounds to 70.7701 and conflicts under the same key.
+
+<details>
+<summary>Try a checkout from the terminal</summary>
+
+Run these commands in one Bash session against the local Compose stack. The credentials belong to the [seeded development realm](config/keycloak/payflow-realm.json).
+
+```bash
+TOKEN=$(curl -fsS http://localhost:8180/realms/payflow/protocol/openid-connect/token \
+  -d 'grant_type=password&client_id=payflow-app&client_secret=payflow-dev-secret' \
+  -d 'username=testuser&password=testuser123' \
+  --data-urlencode 'scope=openid orders:read orders:write' \
+  | python3 -c 'import json, sys; print(json.load(sys.stdin)["access_token"])')
+
+KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
+
+create_order() {
+  curl -sS http://localhost:8080/orders \
+    -H "Authorization: Bearer $TOKEN" \
+    -H "Idempotency-Key: $KEY" \
+    -H 'Content-Type: application/json' \
+    -d "{\"amount\":$1,\"currency\":\"GBP\"}"
+}
+
+ORDER=$(create_order 70.77)
+echo "$ORDER" | python3 -m json.tool
+ID=$(echo "$ORDER" | python3 -c 'import json, sys; print(json.load(sys.stdin)["id"])')
+
+curl -fsS "http://localhost:8080/orders/$ID" -H "Authorization: Bearer $TOKEN"
+```
+
+Run `create_order 70.77` again to retrieve the original order, then `create_order 77.77` to see the conflict. Keep the same `KEY` for both calls.
+
+</details>
+
+The [exception handler](src/main/java/com/gozzerks/payflow/exception/GlobalExceptionHandler.java) returns problem details for application errors, including invalid input (`400`), missing orders (`404`) and key conflicts (`409`). The order creation limit is 50 requests per second per application instance. Excess requests receive `429`. Spring Security handles missing or invalid tokens (`401`) and insufficient scopes (`403`).
+
+## Inspect a running checkout
+
+| Local service | What to inspect |
+| --- | --- |
+| [Swagger UI](http://localhost:8080/swagger-ui/index.html) · [OpenAPI JSON](http://localhost:8080/v3/api-docs) | Request schemas, authentication and response codes |
+| [RabbitMQ management](http://localhost:15672) | Watch a failed delivery move between queues. Sign in with `guest` / `guest` |
+| [Zipkin](http://localhost:9411) | Follow a request across HTTP and RabbitMQ. Match trace IDs to structured application logs |
+| [Actuator metrics](http://localhost:8080/actuator/metrics) · [Circuit breakers](http://localhost:8080/actuator/circuitbreakers) | Inspect application metrics and the state of `paymentGateway` |
+| [Keycloak](http://localhost:8180) | Inspect the `payflow` realm and its scopes. Local admin credentials are `admin` / `admin` |
+
+<details>
+<summary>Development setup and failure simulation</summary>
+
+To run the application from your IDE or terminal with JDK 21, start only its dependencies. Leave port 8080 free for the local app.
 
 ```bash
 docker compose up -d db rabbitmq keycloak zipkin
-```
-
-Then run the application locally:
-
-```bash
 ./mvnw spring-boot:run
 ```
 
-### Accessing Services
+PostgreSQL listens on host port 5433 and RabbitMQ on 5672. Compare [local settings](src/main/resources/application.yml) with [Compose](docker-compose.yml) for container addresses and tracing configuration.
 
-| Service             | URL                                         | Credentials   |
-|---------------------|---------------------------------------------|---------------|
-| PayFlow API         | http://localhost:8080                       | JWT required  |
-| Swagger UI          | http://localhost:8080/swagger-ui/index.html | -             |
-| OpenAPI JSON        | http://localhost:8080/v3/api-docs           | -             |
-| RabbitMQ Management | http://localhost:15672                      | guest / guest |
-| Keycloak Admin      | http://localhost:8180                       | admin / admin |
-| Zipkin Dashboard    | http://localhost:9411                       | -             |
-| Health Check        | http://localhost:8080/actuator/health       | -             |
+The regular simulator fails one in every ten attempts on average. Set `PAYMENT_FAILURE_RATE=0` to disable random failures or `1` to fail every attempt. The browser scenarios use their own outcomes.
 
-### Actuator Endpoints
+Run `./demo.sh` to include validation and a burst of requests against the rate limiter. On the full Compose stack, `./demo.sh --dlq-demo` also restarts the app in always-fail mode and restores its normal configuration at the end. If interrupted, run `docker compose up -d --no-deps app` with your usual environment to restore it.
 
-| Endpoint                         | Description                                    |
-|----------------------------------|------------------------------------------------|
-| `/actuator/health`               | Application health with DB and RabbitMQ status |
-| `/actuator/info`                 | Build info (name, version, Java version)       |
-| `/actuator/metrics`              | Micrometer metrics                             |
-| `/actuator/circuitbreakers`      | Circuit breaker state and configuration        |
-| `/actuator/circuitbreakerevents` | Circuit breaker event history                  |
-| `/actuator/ratelimiters`         | Rate limiter state and metrics                 |
-| `/actuator/retries`              | Retry configuration and event history          |
+</details>
 
----
+## Testing and delivery
 
-## Demo Walkthrough
-
-`demo.sh` runs a guided, end-to-end tour of the running stack. It requires `python3` on the host for JSON parsing. Bring the full stack up first (`docker compose up -d --build`), then:
+Run the full suite with JDK 21 and Docker available to Testcontainers.
 
 ```bash
-./demo.sh              # steps 1-6
-./demo.sh --dlq-demo   # also runs step 7: the live dead-letter retry cycle
+./mvnw clean verify
 ```
 
-It walks through:
+- [Service tests](src/test/java/com/gozzerks/payflow/service/OrderServiceEdgeCaseTest.java) use Mockito to force rare paths, including a losing insert and a failed broker publish.
+- [Demo tests](src/test/java/com/gozzerks/payflow/controller/DemoControllerTest.java) use H2 and a mocked broker to hold an approval open while a second worker tries to mark the order failed.
+- [Integration tests](src/test/java/com/gozzerks/payflow/integration/PaymentFlowIntegrationTest.java) exercise HTTP, PostgreSQL and RabbitMQ. [Testcontainers](src/test/java/com/gozzerks/payflow/config/TestcontainersConfiguration.java) provisions the database and broker.
 
-1. **Health check** - confirms PostgreSQL, RabbitMQ, Keycloak, and Zipkin are all up
-2. **Authenticate** - fetches a JWT from Keycloak
-3. **Normal flow** - creates an order and waits for the async payment to settle
-4. **Idempotency** - replays the same `Idempotency-Key` and shows no duplicate is created
-5. **Validation** - sends bad input and shows the `400` Problem Detail response
-6. **Rate limiter** - bursts past 50 req/s and shows `429` rejections
-7. **DLQ retry** *(with `--dlq-demo`)* - forces a payment failure and follows the message through `payment.dlq` until the order is marked `FAILED`
+[GitHub Actions](.github/workflows/ci.yml) runs verification on pushes and pull requests to `master`. JaCoCo enforces 77% line coverage per package and writes the report to `target/site/jacoco/index.html`. After a successful push to `master`, CI publishes the [Docker image](Dockerfile) to GitHub Container Registry with commit and `latest` tags.
 
-Each run uses a fresh per-run ID, so idempotency keys never collide between runs.
+## Current limitations
 
----
+PayFlow is a local simulation. The demo and management endpoints are public, and the stack includes development credentials. Keep it on a trusted development machine.
 
-## RabbitMQ Topology
+- **Order ownership.** The API checks JWT scopes, but anyone with read access can retrieve an order by ID. All callers share the same pool of idempotency keys.
+- **Event publication.** If the app crashes after saving an order but before publishing its payment request, the order can remain in `PROCESSING`. Retrying with the same key returns the order without sending a new event.
+- **Circuit breaker timing.** Each blocked call counts towards the retry limit. An order can reach `FAILED` in about 15 seconds without reaching the gateway, while the circuit breaker stays open for 30 seconds.
 
-```
-payment.exchange (TopicExchange)
-       |
-       | payment.routing.key
-       v
-payment.queue (durable)
-  - dead-letter-exchange: dlx
-  - dead-letter-routing-key: payment.routing.key
-       |
-       | on rejection
-       v
-dlx (TopicExchange)
-       |
-       | payment.routing.key
-       v
-payment.dlq (durable)
-  - dead-letter-exchange: payment.exchange
-  - dead-letter-routing-key: payment.routing.key
-  - x-message-ttl: 5000ms
-       |
-       | after 5s TTL
-       v
-payment.exchange  (back to main queue)
-```
-
-Messages cycle between `payment.queue` and `payment.dlq` until either the payment succeeds or the retry count (tracked via `x-death` header) reaches 3, at which point the order is marked as permanently `FAILED`.
-
----
-
-## Testing
-
-### Test Layers
-
-| Layer       | Annotation                            | Purpose                                          | Example                                                                                                             |
-|-------------|---------------------------------------|--------------------------------------------------|---------------------------------------------------------------------------------------------------------------------|
-| Unit        | `@ExtendWith(MockitoExtension.class)` | Service logic, entity methods                    | `OrderServiceTest`, `OrderServiceEdgeCaseTest`, `PaymentServiceTest`                                                |
-| Slice       | `@WebMvcTest`                         | Controller routing, exception handling, security | `OrderControllerTest`, `OrderControllerEdgeCaseTest`, `HomeControllerTest`                                          |
-| Integration | `@SpringBootTest` + Testcontainers    | Full flow: HTTP -> DB -> RabbitMQ                | `PaymentFlowIntegrationTest`, `EdgeCaseIntegrationTest`, `CircuitBreakerBehaviourTest`, `ResilienceIntegrationTest` |
-
-### Running Tests
-
-```bash
-# All tests (unit + slice + integration)
-./mvnw test
-
-# All tests + JaCoCo coverage enforcement (minimum 77% per package)
-./mvnw verify
-
-# Single test class
-./mvnw test -Dtest=OrderServiceTest
-
-# Single test method
-./mvnw test -Dtest=OrderServiceTest#shouldCreateOrder
-```
-
-### Test Infrastructure
-
-Integration tests use **Testcontainers** with `reuse = true` for PostgreSQL 16 and RabbitMQ 3.13. Containers are autoconfigured via `@ServiceConnection` - no manual URL/port wiring. Tracing and RabbitMQ observation are disabled in the test profile to avoid interference.
-
-### Code Coverage
-
-JaCoCo enforces a minimum of **77% line coverage per package** during `./mvnw verify`. The `PayflowApplication` class (entry point) is excluded. Coverage reports are generated at `target/site/jacoco/index.html`.
-
----
-
-## CI/CD Pipeline
-
-The GitHub Actions workflow (`.github/workflows/ci.yml`) runs on every push and pull request to `master`:
-
-**Build & Test Job:**
-1. Checkout code
-2. Set up Java 21 (Temurin) with Maven cache
-3. Run `./mvnw clean verify` (compiles, runs all 214 tests, enforces 77% coverage)
-4. Upload JaCoCo report as artefact (14-day retention)
-
-**Docker Build & Push Job** (master branch only, after tests pass):
-1. Authenticate with GitHub Container Registry
-2. Build multi-stage Docker image (Maven builder -> JRE Alpine runtime)
-3. Push to GHCR with `latest` and commit SHA tags
-
-### Docker Image
-
-The multi-stage Dockerfile produces a minimal runtime image:
-- **Builder stage:** `maven:3.9-eclipse-temurin-21` - compiles and packages the JAR
-- **Runtime stage:** `eclipse-temurin:21-jre-alpine` - runs as non-root user (`appuser`, UID 1001)
-- **JVM flags:** `-XX:+UseContainerSupport -XX:MaxRAMPercentage=75.0`
-- **Health check:** `curl -f http://localhost:8080/actuator/health`
-
----
-
-## Project Structure
-
-```
-src/main/java/com/gozzerks/payflow/
-├── PayflowApplication.java
-├── config/
-│   ├── OpenApiConfig.java          # Swagger UI + OAuth2 password flow
-│   ├── RabbitMQConfig.java         # Queue/exchange topology, DLQ config
-│   └── SecurityConfig.java         # JWT auth, scope-based authorization
-├── controller/
-│   ├── HomeController.java         # Root endpoint with service links
-│   └── OrderController.java        # POST /orders, GET /orders/{id}
-├── dto/
-│   ├── CreateOrderRequest.java     # Validated request (amount, currency)
-│   └── OrderResponse.java          # API response record
-├── event/
-│   ├── PaymentConsumer.java        # RabbitMQ listener, retry tracking
-│   └── PaymentRequestedEvent.java  # Message payload record
-├── exception/
-│   ├── GlobalExceptionHandler.java # ProblemDetail responses (400-503)
-│   ├── OrderNotFoundException.java
-│   └── PaymentGatewayException.java
-├── model/
-│   ├── Order.java                  # JPA entity
-│   └── OrderStatus.java           # PENDING, PROCESSING, PAID, FAILED
-├── repository/
-│   └── OrderRepository.java       # findByIdempotencyKey
-└── service/
-    ├── OrderService.java          # Idempotency check, event publishing
-    └── PaymentService.java        # @CircuitBreaker + @Retry + @Transactional
-```
-
----
-
-## Configuration Reference
-
-### Ports
-
-| Service               | Port  | Notes                          |
-|-----------------------|-------|--------------------------------|
-| PayFlow API           | 8080  | Main application               |
-| PostgreSQL            | 5433  | Non-default to avoid conflicts |
-| RabbitMQ (AMQP)       | 5672  | Message broker                 |
-| RabbitMQ (Management) | 15672 | Web UI                         |
-| Keycloak              | 8180  | OAuth2/JWT issuer              |
-| Zipkin                | 9411  | Trace collector                |
-
-### Resilience4j Settings
-
-| Pattern         | Instance         | Key Settings                                                         |
-|-----------------|------------------|----------------------------------------------------------------------|
-| Circuit Breaker | `paymentGateway` | 10-call sliding window, 50% threshold, 30s open wait, auto half-open |
-| Retry           | `paymentGateway` | 3 attempts, 500ms wait, retries `PaymentGatewayException` only       |
-| Rate Limiter    | `createOrder`    | 50 req/s, immediate rejection                                        |
-
-### Environment Variables (Docker Compose)
-
-| Variable                                                | Default                                                             | Description                                       |
-|---------------------------------------------------------|---------------------------------------------------------------------|---------------------------------------------------|
-| `SPRING_DATASOURCE_URL`                                 | `jdbc:postgresql://db:5432/payflow`                                 | Database connection                               |
-| `SPRING_DATASOURCE_USERNAME`                            | `payflow`                                                           | Database user                                     |
-| `SPRING_DATASOURCE_PASSWORD`                            | `securepassword`                                                    | Database password                                 |
-| `SPRING_RABBITMQ_HOST`                                  | `rabbitmq`                                                          | Message broker host                               |
-| `SPRING_SECURITY_OAUTH2_RESOURCESERVER_JWT_JWK_SET_URI` | `http://keycloak:8080/realms/payflow/protocol/openid-connect/certs` | In-network JWKS endpoint for token validation     |
-| `KC_HOSTNAME_URL` (Keycloak service)                    | `http://localhost:8180`                                             | Pins the token issuer so host and container agree |
-| `MANAGEMENT_ZIPKIN_TRACING_ENDPOINT`                    | `http://zipkin:9411/api/v2/spans`                                   | Trace export                                      |
-
----
-
-## Author
-
-Built by **Vivaldo Djol** - [github.com/VivaldoDjol](https://github.com/VivaldoDjol).
-
-## License
-
-Released under the [MIT License](LICENSE).
+Built by [Vivaldo Djol](https://github.com/VivaldoDjol) · [MIT License](LICENSE)
